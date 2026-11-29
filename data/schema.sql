@@ -1,0 +1,11 @@
+-- data/schema.sql — database tables. Owner: Dev 2.
+-- TODO (Dev 2): create these tables (columns should match shared/contract.py):
+--   users          (telegram_id, name, cohort, is_senior, joined_at)
+--   items          (id, title, kind, source, deadline, details, action_needed,
+--                   org_or_module, link, cohort_tags, is_public, owner_id,
+--                   created_at, updated_at)
+--   user_items     (telegram_id, item_id, saved_at)        -- who saved/accepted what
+--   change_log     (id, item_id, field_name, old_value, new_value, changed_by, changed_at)
+--   cohort_events  (item_id, cohort, stage)                -- e.g. Y3 Berkeley exchange
+--   senior_links   (senior_id, item_id)                    -- which senior has done what
+--   senior_pings   (id, from_id, senior_id, item_id, question, sent_at)
