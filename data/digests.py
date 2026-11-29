@@ -39,7 +39,7 @@ def _section(title: str, items: list[Item]) -> str:
     return title + '\n' + (body or 'Nothing to flag here.')
 
 
-def _public_stage(item: Item, cohort: Cohort, stages: dict[int, str], saved: bool) -> str | None:
+def _public_stage(item: Item, cohort: Cohort, stages: dict[int, str]) -> str | None:
     """Explicit preparation metadata takes priority over audience tags."""
     stage = stages.get(item.id)
     if stage in ('Relevant now', 'Start preparing'):
@@ -47,8 +47,7 @@ def _public_stage(item: Item, cohort: Cohort, stages: dict[int, str], saved: boo
     if not item.cohort_tags or cohort in item.cohort_tags:
         return 'Relevant now'
     # A higher-year tag alone is not a reason to prompt early preparation.
-    # Keep anything explicitly saved, even if its audience is another cohort.
-    return 'Relevant now' if saved else None
+    return None
 
 
 def daily_digest(telegram_id: int, now: datetime | None = None) -> str:
@@ -65,9 +64,12 @@ def daily_digest(telegram_id: int, now: datetime | None = None) -> str:
 
 
 def weekly_digest(telegram_id: int, now: datetime | None = None) -> str:
-    """Ready-to-send text: opportunities, exams and graded deadlines, split into
-    "Relevant now" and "Start preparing" using the user's cohort.
-    Includes any crunch-week warning. Never includes other users' private items."""
+    """Separate saved deadlines from public discovery and cohort preparation.
+
+    Saved items appear only under "Your upcoming deadlines", including accepted
+    public items. Discovery/preparation sections contain only unsaved public
+    items. Every section uses the same one-month window and privacy rules.
+    """
     user = db.get_user(telegram_id)
     if user is None:
         return 'Use /start to subscribe before requesting a digest.'
@@ -78,21 +80,26 @@ def weekly_digest(telegram_id: int, now: datetime | None = None) -> str:
     candidates = {item.id: item for item in db.public_items()}
     candidates.update(saved)
     stages = db.cohort_stages(user.cohort)
-    relevant, preparing = [], []
+    upcoming, opportunities, preparing = [], [], []
     for item in candidates.values():
         # Unknown dates stay in the saved list, but cannot be placed inside a
         # one-month reminder window with confidence.
         if item.deadline is None or not (now <= planner._as_sgt(item.deadline) <= end):
             continue
-        stage = (_public_stage(item, user.cohort, stages, item.id in saved)
-                 if item.is_public else 'Relevant now')
+        # A saved item is a commitment regardless of its source or cohort stage.
+        # Keep it out of discovery sections so it is never listed twice.
+        if item.id in saved:
+            upcoming.append(item)
+            continue
+        stage = _public_stage(item, user.cohort, stages)
         if stage == 'Relevant now':
-            relevant.append(item)
+            opportunities.append(item)
         elif stage == 'Start preparing':
             preparing.append(item)
     sections = [
         f'Weekly digest - {user.cohort.value}\nUpcoming deadlines through {end:%d %b %Y, %H:%M} SGT (one month ahead).',
-        _section('Relevant now', relevant),
+        _section('Your upcoming deadlines', upcoming),
+        _section('Opportunities for you', opportunities),
         _section('Start preparing', preparing),
     ]
     # Six calendar weeks cover any one-month span; the exact cutoff is applied
