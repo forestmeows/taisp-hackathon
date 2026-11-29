@@ -270,6 +270,126 @@ def _self_test() -> None:
         from ai.extract import _cutoff_clock
         assert _cutoff_clock("2pm-4pm") == "14:00:00" and _cutoff_clock("10:00 am to 1:00 pm") == "10:00:00"
 
+    def telegram_deadlines() -> None:
+        from ai.extract import _cutoff_clock
+
+        original = ("From TAISP Office: Year 2 scholars are invited to apply for an AI research workshop. "
+                    "Registration closes on 2 December 2026 at 5pm SGT. "
+                    "Interested scholars should submit a short statement of interest.")
+        revision = ("UPDATE from TAISP Office: The registration deadline for the Year 2 AI research workshop "
+                    "has been extended to 4 December 2026 at 6:00 PM SGT. "
+                    "All other application requirements remain unchanged.")
+
+        def simulate(text: str, date: str, clock: str, excerpt: str, iso: str | None) -> ExtractedItem:
+            response = dict(
+                title="AI research workshop", kind="OPPORTUNITY", source="TAISP", org_or_module="TAISP Office",
+                details="", action_needed="Submit a short statement of interest.", link="", cohort_tags=["Y2"],
+                confidence=0.95, deadline=iso, cutoff_date=date, cutoff_time=clock,
+                cutoff_excerpt=excerpt, source_evidence="TAISP Office",
+            )
+            with patch("ai.extract.generate_json", side_effect=lambda *args, validate: validate(response)):
+                return extract(text)
+
+        for form in ("5pm", "5 pm", "5:00 PM", "17:00", "1700H"):
+            for clock in (form, f"{form} SGT"):
+                assert _cutoff_clock(clock) == "17:00:00", clock
+                line = f"Registration closes on 2 December 2026 at {clock}."
+                result = simulate("From TAISP Office: " + line, "2 December 2026", clock, line, None)
+                assert result.deadline.isoformat() == "2026-12-02T17:00:00+08:00", clock
+
+        first = simulate(original, "2 December 2026", "5pm SGT",
+                         "Registration closes on 2 December 2026 at 5pm SGT.",
+                         "2026-12-02T23:59:00+00:00")
+        assert first.deadline.isoformat() == "2026-12-02T17:00:00+08:00"
+        assert "Time not stated" not in first.details
+        second = simulate(revision, "4 Dec 2026", "18:00",
+                          "The registration deadline has been extended to 4 Dec 2026 at 6:00PM SGT.",
+                          None)
+        assert second.deadline.isoformat() == "2026-12-04T18:00:00+08:00"
+        assert second.confidence >= 0.7
+
+        partial = "Registration closes on 2 December 2026."
+        assert simulate(partial, "2 Dec 2026", "", partial, None).deadline.hour == 23
+        invalid = "Registration closes on 2 December 2026 at 25:99 SGT."
+        for clock in ("25:99 SGT", ""):
+            failed = simulate(invalid, "2 December 2026", clock, invalid, None)
+            assert failed.deadline is None and failed.confidence < 0.7
+            assert "Time not stated" not in failed.details
+        with_schedule = original + " Workshop starts on 2 December 2026 at 8pm SGT."
+        result = simulate(with_schedule, "2 December 2026", "8pm SGT", with_schedule.split(". ")[-1],
+                          "2026-12-02T20:00:00+08:00")
+        assert result.deadline.isoformat() == "2026-12-02T17:00:00+08:00"
+        missing_year = "Registration closes on 5 January at 5pm SGT."
+        with patch("ai.extract._cutoff_day", side_effect=lambda value, today=None, hint=None: _real_cutoff_day(
+            value, today=datetime(2026, 12, 20).date(), hint=hint,
+        )):
+            result = simulate(missing_year, "5 Jan", "5pm", missing_year, None)
+        assert result.deadline.isoformat() == "2027-01-05T17:00:00+08:00"
+
+    def superseded_action_cutoff() -> None:
+        old = replace(
+            stored, title="AI research workshop", deadline=datetime.fromisoformat("2026-12-02T17:00:00+08:00"),
+            action_needed=("Apply by 2 December 2026 at 5pm SGT and submit a short statement of interest. "
+                           "Portfolio uploads close on 3 December 2026 at 12:00 SGT."),
+        )
+        new = replace(
+            original, title=old.title, deadline=datetime.fromisoformat("2026-12-04T18:00:00+08:00"),
+            details="Registration deadline has been extended to 4 December 2026 at 6:00 PM SGT.",
+            action_needed="Apply by 4 December 2026 at 18:00 SGT.",
+        )
+        with patch("ai.match._judge", return_value={"candidate_id": old.id, "reason": "Same workshop."}):
+            result = find_match(new, [old])
+            applied = replace(old, **{field: value for field, (_, value) in result.changes.items()})
+            assert "statement of interest" in applied.action_needed
+            assert "3 December 2026 at 12:00 SGT" in applied.action_needed
+            assert "4 December 2026 at 18:00 SGT" in applied.action_needed
+            assert "2 December 2026 at 5pm" not in applied.action_needed
+            assert find_match(new, [applied]).changes == {}
+
+            ambiguous = replace(old, action_needed="Apply by the original deadline and submit a short statement of interest.")
+            result = find_match(new, [ambiguous])
+            assert "superseded" in result.changes["action_needed"][1]
+            assert ambiguous.action_needed in result.changes["action_needed"][1]
+            scoped = replace(new, details="Deadline extended for Group Leaders only.")
+            assert "deadline" not in find_match(scoped, [old]).changes
+
+    def cross_kind_workshop() -> None:
+        old = replace(
+            stored, title="AI Research Workshop Application", kind=Kind.OPPORTUNITY,
+            cohort_tags=[Cohort.Y2], deadline=datetime.fromisoformat("2026-12-02T17:00:00+08:00"),
+            action_needed="Apply by 2 December 2026 at 5pm SGT and submit a short statement of interest.",
+        )
+        revised = replace(
+            original, title="Year 2 AI research workshop registration", kind=Kind.EVENT,
+            cohort_tags=[Cohort.Y2], deadline=datetime.fromisoformat("2026-12-04T18:00:00+08:00"),
+            details="The registration deadline has been extended to 4 December 2026 at 6:00 PM SGT.",
+            action_needed="Apply by 4 December 2026 at 18:00 SGT.",
+        )
+        with patch("ai.match._judge", return_value={"candidate_id": old.id, "reason": "Same workshop."}) as judge:
+            result = find_match(revised, [old])
+            judge.assert_called_once_with(revised, [old])
+            assert result.is_same and result.existing_item_id == old.id
+            applied = replace(old, **{field: value for field, (_, value) in result.changes.items()})
+            assert applied.kind is Kind.OPPORTUNITY and applied.deadline == revised.deadline
+            assert "submit a short statement of interest" in applied.action_needed
+            assert "2 December 2026 at 5pm" not in applied.action_needed
+            assert find_match(revised, [applied]).changes == {}
+
+        distinct = replace(old, title="AI Research Workshop Application: January intake",
+                           details="This is a separate January workshop intake.")
+        with patch("ai.match._judge", return_value={"candidate_id": None, "reason": "Different intake."}) as judge:
+            assert not find_match(revised, [distinct]).is_same
+            judge.assert_called_once_with(revised, [distinct])
+
+        weak = replace(old, title="Year 2 Workshop Application")
+        exam = replace(old, id=50, kind=Kind.EXAM)
+        assignment = replace(old, id=51, kind=Kind.ASSIGNMENT)
+        with patch("ai.match._judge") as judge:
+            assert not find_match(revised, [weak, exam, assignment]).is_same
+            assert not find_match(replace(revised, kind=Kind.EXAM), [old, assignment]).is_same
+            assert not find_match(replace(revised, kind=Kind.ASSIGNMENT), [old, exam]).is_same
+            judge.assert_not_called()
+
     def safe_diagnostics() -> None:
         private = "private provider message"
         throttled = APIError(429, {"error": {"message": private}})
@@ -309,6 +429,9 @@ def _self_test() -> None:
         ("Deadline and source evidence", deadline_and_source_evidence),
         ("Exam caption, date without year/time, and clean title", exam_caption_and_title),
         ("Numeric dates like 30/11/2026 9am", numeric_dates),
+        ("Telegram deadline regressions and clock formats", telegram_deadlines),
+        ("Superseded action cutoff and repeat matching", superseded_action_cutoff),
+        ("Cross-kind workshop revisions and academic exclusions", cross_kind_workshop),
         ("Safe Gemini diagnostics", safe_diagnostics),
     )
     failures = 0
