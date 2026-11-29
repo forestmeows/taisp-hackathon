@@ -10,8 +10,8 @@ from html import escape
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-from bot.priority import BADGE
-from shared.contract import ChangeLogEntry, Cohort, CrunchWeek, ExtractedItem, Item, MatchResult, Source, User
+from bot.priority import BADGE, SGT
+from shared.contract import ChangeLogEntry, Cohort, CrunchWeek, ExtractedItem, Item, Kind, MatchResult, Source, User
 
 # ---------------------------------------------------------------------------
 # Small helpers
@@ -60,7 +60,8 @@ def _short(value: object, limit: int = 160) -> str:
 
 
 def _item_lines(title, kind, source, deadline, action, cohort_tags) -> list[str]:
-    lines = [f"<b>{esc(title)}</b>", f"{SOURCE_TAG[source]} · {esc(kind.value.title())}"]
+    kind_label = getattr(kind, 'value', str(kind or 'Unclassified')).title()
+    lines = [f"<b>{esc(title)}</b>", f"{SOURCE_TAG[source]} · {esc(kind_label)}"]
     lines.append(f"⏰ {fmt_date(deadline)}")
     if action:
         lines.append(f"👉 {esc(_short(action, 200))}")
@@ -278,22 +279,96 @@ def format_unpublished(item: Item, copies: int, kept: bool) -> str:
     return text
 
 
-def format_my_list_header(items: list[Item], levels: dict[int, tuple[str, bool]]) -> str:
+def is_overdue(item: Item, now: datetime | None = None) -> bool:
+    """Assignments and uncertain types stay tracked after a confirmed deadline."""
+    if item.deadline is None or item.kind in (Kind.EXAM, Kind.OPPORTUNITY):
+        return False
+    deadline = item.deadline if item.deadline.tzinfo else item.deadline.replace(tzinfo=SGT)
+    return deadline < (now or datetime.now(SGT))
+
+
+def format_my_list_header(
+    items: list[Item], levels: dict[int, tuple[str, bool]], now: datetime | None = None,
+) -> str:
     if not items:
         return "📋 Your list is empty (or everything is done 🎉). Forward me anything to add to it!"
     counts = {level: sum(1 for lv, _ in levels.values() if lv == level) for level in BADGE}
     by_source = {src: sum(1 for i in items if i.source == src) for src in Source}
     sources = " · ".join(f"{SOURCE_TAG[src]} {n}" for src, n in by_source.items() if n)
-    return (f"📋 <b>Your list</b> — {len(items)} upcoming item(s), most important first\n"
+    overdue = sum(is_overdue(item, now) for item in items)
+    overdue_line = f'\n⚠️ {overdue} overdue item(s)' if overdue else ''
+    return (f"📋 <b>Your list</b> — {len(items)} saved item(s), most important first\n"
             f"{BADGE['HIGH']} {counts['HIGH']} · {BADGE['MEDIUM']} {counts['MEDIUM']} · {BADGE['LOW']} {counts['LOW']}\n"
-            f"{sources}\n\n"
-            "Under each item: <b>🔼 Priority</b> · <b>✏️ Edit</b> · <b>📎 Original Message</b> (the message you sent) · "
-            "<b>✅ Done / Delete</b>")
+            f"{sources}{overdue_line}\n\n"
+            "Select an item below for <b>🔼 Priority</b>, <b>✏️ Edit</b>, "
+            "<b>📎 Original Message</b> or <b>✅ Done / Delete</b>.")
 
 
-def format_my_list_item(item: Item, level: str, overridden: bool) -> str:
+def format_my_list_item(
+    item: Item, level: str, overridden: bool, now: datetime | None = None,
+) -> str:
     who = " (set by you)" if overridden else ""
-    return f"{BADGE[level]}{who}\n{format_item(item)}"
+    status = '\n⚠️ <b>Overdue</b>' if is_overdue(item, now) else ''
+    return f"{BADGE[level]}{who}{status}\n{format_item(item)}"
+
+
+def _my_list_entry(item: Item, number: int, level: str, now: datetime) -> str:
+    """Compact entries leave room for several items in one Telegram message."""
+    status = ' · ⚠️ <b>Overdue</b>' if is_overdue(item, now) else ''
+    text = (f'{number}. {BADGE[level]}{status}\n'
+            f'<b>{esc(_short(item.title, 120))}</b> · {SOURCE_TAG[item.source]}\n'
+            f'⏰ {fmt_date(item.deadline)}')
+    if item.action_needed:
+        text += f'\n👉 {esc(_short(item.action_needed, 100))}'
+    return text
+
+
+def my_list_pages(
+    items: list[Item], levels: dict[int, tuple[str, bool]], now: datetime,
+) -> list[list[Item]]:
+    """Bound both keyboard size and text length; no items are discarded."""
+    pages, page, size = [], [], 0
+    for number, item in enumerate(items, start=1):
+        entry = _my_list_entry(item, number, levels[item.id][0], now)
+        # Count UTF-16 units conservatively, including HTML markup. Leave room
+        # for the heading/footer below Telegram's 4096-character message limit.
+        length = len(entry.encode('utf-16-le')) // 2 + 2
+        if page and (size + length > 3200 or len(page) >= 8):
+            pages.append(page)
+            page, size = [], 0
+        page.append(item)
+        size += length
+    if page:
+        pages.append(page)
+    return pages or [[]]
+
+
+def format_my_list_page(
+    items: list[Item], levels: dict[int, tuple[str, bool]], page: int,
+    total_pages: int, start_number: int, now: datetime,
+) -> str:
+    heading = f'📋 <b>Your items</b> · Page {page + 1}/{total_pages}'
+    if not items:
+        return heading + '\n\nNo items to show. Expired exams and opportunities are hidden.'
+    entries = [_my_list_entry(item, number, levels[item.id][0], now)
+               for number, item in enumerate(items, start=start_number)]
+    return heading + '\n\n' + '\n\n'.join(entries) + '\n\nSelect an item to manage it.'
+
+
+def my_list_page_buttons(
+    items: list[Item], page: int, total_pages: int, start_number: int,
+) -> InlineKeyboardMarkup | None:
+    rows = [[InlineKeyboardButton(
+        f'{number}. {_short(" ".join(item.title.split()), 40)}', callback_data=f'li:{item.id}',
+    )] for number, item in enumerate(items, start=start_number)]
+    navigation = []
+    if page > 0:
+        navigation.append(InlineKeyboardButton('⬅️ Previous', callback_data=f'lp:{page - 1}'))
+    if page + 1 < total_pages:
+        navigation.append(InlineKeyboardButton('Next ➡️', callback_data=f'lp:{page + 1}'))
+    if navigation:
+        rows.append(navigation)
+    return InlineKeyboardMarkup(rows) if rows else None
 
 
 def _edit_template(title: str, deadline: datetime | None) -> str:
