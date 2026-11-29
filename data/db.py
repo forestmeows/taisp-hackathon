@@ -41,10 +41,22 @@ def _connect() -> Iterator[sqlite3.Connection]:
         connection.row_factory = sqlite3.Row
         connection.execute('PRAGMA foreign_keys = ON')
         connection.executescript((ROOT / 'data/schema.sql').read_text(encoding='utf-8'))
+        _migrate(connection)
         with connection:
             yield connection
     finally:
         connection.close()
+
+
+def _migrate(connection: sqlite3.Connection) -> None:
+    """Upgrade a bot.db created before a column existed (CREATE TABLE IF NOT EXISTS
+    never changes an existing table), so nobody has to re-seed and lose data."""
+    columns = {row[1] for row in connection.execute('PRAGMA table_info(user_items)')}
+    for name in ('source_chat_id', 'source_message_id'):
+        if name not in columns:
+            connection.execute(f'ALTER TABLE user_items ADD COLUMN {name} INTEGER')
+    if 'quota' not in {row[1] for row in connection.execute('PRAGMA table_info(items)')}:
+        connection.execute('ALTER TABLE items ADD COLUMN quota INTEGER CHECK (quota IS NULL OR quota >= 1)')
 
 
 def _now() -> str:
@@ -99,6 +111,7 @@ def _item(row: sqlite3.Row) -> Item:
         is_public=bool(row['is_public']), owner_id=row['owner_id'],
         created_at=datetime.fromisoformat(row['created_at']),
         updated_at=datetime.fromisoformat(row['updated_at']),
+        quota=row['quota'],
     )
 
 
@@ -164,7 +177,8 @@ def save_item(item: ExtractedItem, owner_id: int, is_public: bool = False) -> It
             (*values, is_public, owner_id, stamp, stamp),
         )
         item_id = cursor.lastrowid
-        connection.execute('INSERT INTO user_items VALUES (?, ?, ?)', (owner_id, item_id, stamp))
+        connection.execute('INSERT INTO user_items (telegram_id, item_id, saved_at) VALUES (?, ?, ?)',
+                           (owner_id, item_id, stamp))
         return _require_item(connection, item_id)
 
 
@@ -228,8 +242,10 @@ def update_item(item_id: int, changes: dict[str, tuple[object, object]], changed
         connection.execute('BEGIN IMMEDIATE')
         _require_user(connection, changed_by)
         current = _require_item(connection, item_id)
-        if not current.is_public and current.owner_id != changed_by:
-            raise PermissionError('Only the owner can update a private item')
+        # Private items: only the owner. Public items: only the publisher (owner_id),
+        # so nobody else can change important details everyone relies on.
+        if current.owner_id != changed_by:
+            raise PermissionError('Only the owner/publisher can update this item')
 
         updates = {}
         for name, (old_value, new_value) in changes.items():
@@ -288,6 +304,128 @@ def accept_public_item(telegram_id: int, item_id: int) -> Item:
             (telegram_id, item_id, _now()),
         )
         return item
+
+
+def set_original(telegram_id: int, item_id: int, chat_id: int | None, message_id: int | None) -> None:
+    """Remember (or with None, forget) which Telegram message this user saved the item from.
+    Only touches the user's own save, so it never affects anyone else's list."""
+    with _connect() as connection:
+        connection.execute(
+            '''UPDATE user_items SET source_chat_id = ?, source_message_id = ?
+               WHERE telegram_id = ? AND item_id = ?''',
+            (chat_id, message_id, telegram_id, item_id),
+        )
+
+
+def original_for(telegram_id: int, item_id: int) -> tuple[int, int] | None:
+    """(chat_id, message_id) of the user's original message for this item, or None."""
+    with _connect() as connection:
+        row = connection.execute(
+            '''SELECT source_chat_id, source_message_id FROM user_items
+               WHERE telegram_id = ? AND item_id = ? AND source_message_id IS NOT NULL''',
+            (telegram_id, item_id),
+        ).fetchone()
+        return (row[0], row[1]) if row else None
+
+
+def originals_for(telegram_id: int) -> dict[int, tuple[int, int]]:
+    """{item_id: (chat_id, message_id)} for every item on the user's list that has one."""
+    with _connect() as connection:
+        return {row[0]: (row[1], row[2]) for row in connection.execute(
+            '''SELECT item_id, source_chat_id, source_message_id FROM user_items
+               WHERE telegram_id = ? AND source_message_id IS NOT NULL''',
+            (telegram_id,),
+        )}
+
+
+SHAREABLE_KINDS = (Kind.OPPORTUNITY.value, Kind.EVENT.value)
+
+
+def publish_item(item_id: int, telegram_id: int) -> Item:
+    """Share a user's own private OPPORTUNITY/EVENT to the public repository (/browse).
+
+    owner_id records the publisher. Publishing takes it OFF the publisher's own
+    list (save count starts at 0): like everyone else, they ✅ Accept it in /browse
+    if they want it on their /mylist. Assignments, exams and PERSONAL-source items
+    can never be published.
+    """
+    with _connect() as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        _require_user(connection, telegram_id)
+        item = _require_item(connection, item_id)
+        if item.owner_id != telegram_id:
+            raise PermissionError('Only the person who saved this item can share it')
+        if item.is_public:
+            return item
+        if item.kind.value not in SHAREABLE_KINDS or item.source == Source.PERSONAL:
+            raise ValueError('Only opportunities and events (not personal items) can be shared')
+        connection.execute('UPDATE items SET is_public = 1, updated_at = ? WHERE id = ?', (_now(), item_id))
+        connection.execute('DELETE FROM user_items WHERE telegram_id = ? AND item_id = ?', (telegram_id, item_id))
+        return _require_item(connection, item_id)
+
+
+def unpublish_item(item_id: int, telegram_id: int) -> tuple[Item, dict[int, int]]:
+    """Take the publisher's item out of /browse (is_public = 0). It stays on the
+    publisher's own /mylist only if they had accepted it. Anyone else who had saved it gets their OWN private copy
+    (same details, deadline, 📎 Original), because schema.sql never allows a private
+    item on someone else's list. Returns (item, {other_saver_id: their_copy_id})."""
+    with _connect() as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        _require_user(connection, telegram_id)
+        item = _require_item(connection, item_id)
+        if item.owner_id != telegram_id:
+            raise PermissionError('Only the member who published this item can unpublish it')
+        if not item.is_public:
+            return item, {}
+        stamp = _now()
+        copies = {}
+        others = connection.execute(
+            '''SELECT telegram_id, saved_at, source_chat_id, source_message_id FROM user_items
+               WHERE item_id = ? AND telegram_id <> ?''', (item_id, telegram_id),
+        ).fetchall()
+        for row in others:
+            cursor = connection.execute(
+                '''INSERT INTO items
+                   (title, kind, source, deadline, details, action_needed, org_or_module,
+                    link, cohort_tags, quota, is_public, owner_id, created_at, updated_at)
+                   SELECT title, kind, source, deadline, details, action_needed, org_or_module,
+                          link, cohort_tags, quota, 0, ?, ?, ?
+                   FROM items WHERE id = ?''',
+                (row['telegram_id'], stamp, stamp, item_id),
+            )
+            connection.execute('DELETE FROM user_items WHERE telegram_id = ? AND item_id = ?',
+                               (row['telegram_id'], item_id))
+            connection.execute(
+                '''INSERT INTO user_items (telegram_id, item_id, saved_at, source_chat_id, source_message_id)
+                   VALUES (?, ?, ?, ?, ?)''',
+                (row['telegram_id'], cursor.lastrowid, row['saved_at'],
+                 row['source_chat_id'], row['source_message_id']),
+            )
+            copies[row['telegram_id']] = cursor.lastrowid
+        connection.execute('UPDATE items SET is_public = 0, updated_at = ? WHERE id = ?', (stamp, item_id))
+        return _require_item(connection, item_id), copies
+
+
+def set_quota(item_id: int, telegram_id: int, quota: int | None) -> Item:
+    """Publisher sets (or with None, clears) how many slots an opportunity has.
+    Purely informational: saving is never blocked, /browse just shows a warning."""
+    if quota is not None and (type(quota) is not int or quota < 1):
+        raise ValueError('The quota must be a whole number of at least 1 (or none)')
+    with _connect() as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        _require_user(connection, telegram_id)
+        item = _require_item(connection, item_id)
+        if item.owner_id != telegram_id:
+            raise PermissionError('Only the member who published this item can set its quota')
+        if item.quota != quota:
+            connection.execute(
+                '''INSERT INTO change_log (item_id, field_name, old_value, new_value, changed_by, changed_at)
+                   VALUES (?, 'quota', ?, ?, ?, ?)''',
+                (item_id, 'null' if item.quota is None else str(item.quota),
+                 'null' if quota is None else str(quota), telegram_id, _now()),
+            )
+            connection.execute('UPDATE items SET quota = ?, updated_at = ? WHERE id = ?', (quota, _now(), item_id))
+        return _require_item(connection, item_id)
 
 
 def savers_of(item_id: int) -> list[int]:

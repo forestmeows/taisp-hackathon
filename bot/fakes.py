@@ -7,13 +7,13 @@ Why this exists:
 How it works:
     Every function here has EXACTLY the same name, arguments and return type as
     the promised function in shared/contract.py. bot/backend.py decides whether
-    to use these fakes or the real data/ code (env var USE_FAKE_DATA, default 1).
+    to use these fakes or the real data/ code (USE_FAKE_DATA=1 in .env -> fakes; default is real).
 
 Important:
     - Everything lives in Python dictionaries, so it is wiped when the bot restarts.
     - Seeded "fake" scholars/seniors have made-up Telegram ids (900000001+), so
       messages to them are "simulated" (Telegram will refuse them; the bot ignores that).
-    - Delete this file once Dev 2's real data/ code is merged and USE_FAKE_DATA=0 works.
+    - Kept as an OFFLINE BACKUP for the demo (if wifi/Gemini dies): set USE_FAKE_DATA=1.
 """
 
 from __future__ import annotations
@@ -241,6 +241,8 @@ def _to_text(value: object) -> str:
 
 def update_item(item_id: int, changes: dict[str, tuple[object, object]], changed_by: int) -> Item:
     item = _items[item_id]
+    if item.owner_id != changed_by:
+        raise PermissionError("Only the owner/publisher can update this item")
     for field_name, (old, new) in changes.items():
         if field_name == "deadline":
             new = _as_sgt(new)
@@ -262,6 +264,81 @@ def change_log_for(item_id: int) -> list[ChangeLogEntry]:
 def accept_public_item(telegram_id: int, item_id: int) -> Item:
     _saves.setdefault(item_id, set()).add(telegram_id)
     return _items[item_id]
+
+
+_originals: dict[tuple[int, int], tuple[int, int]] = {}  # (telegram_id, item_id) -> (chat_id, message_id)
+
+
+def set_original(telegram_id: int, item_id: int, chat_id: int | None, message_id: int | None) -> None:
+    if message_id is None:
+        _originals.pop((telegram_id, item_id), None)
+    elif telegram_id in _saves.get(item_id, set()):
+        _originals[(telegram_id, item_id)] = (chat_id, message_id)
+
+
+def original_for(telegram_id: int, item_id: int) -> tuple[int, int] | None:
+    return _originals.get((telegram_id, item_id))
+
+
+def originals_for(telegram_id: int) -> dict[int, tuple[int, int]]:
+    return {item_id: src for (uid, item_id), src in _originals.items() if uid == telegram_id}
+
+
+def remove_from_list(telegram_id: int, item_id: int) -> bool:
+    """Bot-only helper (not in the contract): take an item off one user's list.
+    Private items owned by that user are deleted completely."""
+    savers = _saves.get(item_id, set())
+    removed = telegram_id in savers
+    savers.discard(telegram_id)
+    _originals.pop((telegram_id, item_id), None)
+    item = _items.get(item_id)
+    if item and not item.is_public and item.owner_id == telegram_id:
+        _items.pop(item_id, None)
+        _saves.pop(item_id, None)
+    return removed
+
+
+def publish_item(item_id: int, telegram_id: int) -> Item:
+    item = _items[item_id]
+    if item.owner_id != telegram_id:
+        raise PermissionError("Only the person who saved this item can share it")
+    if item.kind not in (Kind.OPPORTUNITY, Kind.EVENT) or item.source == Source.PERSONAL:
+        raise ValueError("Only opportunities and events (not personal items) can be shared")
+    item.is_public = True
+    item.updated_at = sgt_now()
+    _saves.setdefault(item_id, set()).discard(telegram_id)   # publisher accepts it like anyone else
+    _originals.pop((telegram_id, item_id), None)
+    return item
+
+
+def unpublish_item(item_id: int, telegram_id: int) -> tuple[Item, dict[int, int]]:
+    item = _items[item_id]
+    if item.owner_id != telegram_id:
+        raise PermissionError("Only the member who published this item can unpublish it")
+    if not item.is_public:
+        return item, {}
+    copies = {}
+    for saver in sorted(_saves.get(item_id, set()) - {telegram_id}):
+        fields = {k: v for k, v in asdict(item).items() if k in ExtractedItem.__dataclass_fields__}
+        copy = _new_item(ExtractedItem(**fields), saver, is_public=False)
+        copy.quota = item.quota
+        if (saver, item_id) in _originals:
+            _originals[(saver, copy.id)] = _originals.pop((saver, item_id))
+        _saves[item_id].discard(saver)
+        copies[saver] = copy.id
+    item.is_public = False
+    item.updated_at = sgt_now()
+    return item, copies
+
+
+def set_quota(item_id: int, telegram_id: int, quota: int | None) -> Item:
+    if quota is not None and (type(quota) is not int or quota < 1):
+        raise ValueError("The quota must be a whole number of at least 1 (or none)")
+    item = _items[item_id]
+    if item.owner_id != telegram_id:
+        raise PermissionError("Only the member who published this item can set its quota")
+    item.quota = quota
+    return item
 
 
 def savers_of(item_id: int) -> list[int]:

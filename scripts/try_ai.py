@@ -9,7 +9,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from ai.extract import extract, fake_extract
+from ai.extract import _cutoff_day as _real_cutoff_day, extract, fake_extract
 from ai.gemini import GeminiError
 from ai.match import fake_find_match, find_match
 from google.genai.errors import APIError
@@ -184,9 +184,11 @@ def _self_test() -> None:
             with patch("ai.extract.generate_json", side_effect=lambda *args, validate: validate(response)):
                 return extract(text)
 
+        # A date without a time is now kept, scheduled for the end of that day.
         partial = "Registration deadline: 27 August 2026."
         result = simulate(partial)
-        assert result.deadline is None and result.confidence < 0.7 and partial in result.details
+        assert result.deadline.isoformat() == "2026-08-27T23:59:00+08:00", "Date-only cutoff -> 23:59"
+        assert "Time not stated" in result.details
         assert result.source is Source.NTU
         unsupported = simulate(partial, cutoff_time="23:59:59",
                                cutoff_excerpt="Registration deadline: 27 August 2026 at 23:59:59.")
@@ -194,15 +196,40 @@ def _self_test() -> None:
         explicit = simulate("Registration deadline: 27 August 2026, 2359H.",
                             cutoff_time="2359H", deadline="2026-08-27T23:59:00+08:00")
         assert explicit.deadline.isoformat() == "2026-08-27T23:59:00+08:00"
+        # With no registration cutoff, an EVENT's own date and start time become the deadline.
         schedule = simulate("Workshop starts 27 August 2026 at 5 pm.",
                             cutoff_time="5 pm", deadline="2026-08-27T17:00:00+08:00")
-        assert schedule.deadline is None
+        assert schedule.deadline.isoformat() == "2026-08-27T17:00:00+08:00"
+        # The workshop's 5 pm must NOT be borrowed for the registration cutoff.
         mixed = simulate("Registration deadline: 27 August 2026. Workshop starts at 5 pm.",
                          cutoff_time="5 pm", deadline="2026-08-27T17:00:00+08:00")
-        assert mixed.deadline is None
+        assert mixed.deadline.isoformat() == "2026-08-27T23:59:00+08:00"
         extension = simulate("We are extending the nomination period to 27 August 2026, 2359H.",
                              cutoff_time="2359H", deadline="2026-08-27T23:59:00+08:00")
         assert extension.deadline.isoformat() == "2026-08-27T23:59:00+08:00"
+
+    def exam_caption_and_title() -> None:
+        # The bug report: NTULearn screenshot + caption "SC1303 Exam on 5 November worth 15%".
+        response = dict(
+            title="Quiz for Part III", kind="EXAM", source="NTU", org_or_module="",
+            details="Online quiz on NTULearn.", action_needed="Revise Part III", link="",
+            cohort_tags=[], confidence=0.9, deadline=None, cutoff_date="5 November",
+            cutoff_time="", cutoff_excerpt="Exam on 5 November", source_evidence="",
+        )
+        caption = "SC1303 Exam on 5 November worth 15%"
+        with (
+            patch("ai.extract.generate_json", side_effect=lambda *args, validate: validate(response)),
+            patch("ai.extract._cutoff_day", side_effect=lambda value, today=None: _real_cutoff_day(
+                value, today=datetime.fromisoformat("2026-10-20").date())),
+        ):
+            item = extract(text=caption, image_bytes=b"\x89PNG\r\n\x1a\n" + b"\0" * 4 + b"IHDR" + b"\0" * 17)
+        assert item.title == "SC1303 Quiz for Part III (15%)", item.title
+        assert item.org_or_module == "SC1303" and "Weightage: 15%" in item.details
+        assert item.deadline.isoformat() == "2026-11-05T23:59:00+08:00", item.deadline
+        assert item.confidence >= 0.7, "A clear exam date should not need confirming"
+        # Missing year: a date long past this year means next year.
+        assert _real_cutoff_day("5 Jan", today=datetime.fromisoformat("2026-12-20").date()).year == 2027
+        assert _real_cutoff_day("Thu, 5th November", today=datetime.fromisoformat("2026-11-01").date()).isoformat() == "2026-11-05"
 
     def safe_diagnostics() -> None:
         private = "private provider message"
@@ -241,6 +268,7 @@ def _self_test() -> None:
         ("CCDS preservation and repeated updates", additive_ccds_update),
         ("Ranked shortlist limit", shortlist_limit),
         ("Deadline and source evidence", deadline_and_source_evidence),
+        ("Exam caption, date without year/time, and clean title", exam_caption_and_title),
         ("Safe Gemini diagnostics", safe_diagnostics),
     )
     failures = 0

@@ -10,6 +10,7 @@ from html import escape
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
+from bot.priority import BADGE
 from shared.contract import ChangeLogEntry, Cohort, CrunchWeek, ExtractedItem, Item, MatchResult, Source
 
 # ---------------------------------------------------------------------------
@@ -24,7 +25,7 @@ SOURCE_TAG = {
 
 FIELD_LABEL = {
     "title": "Title", "source": "Source", "deadline": "Deadline", "details": "Details",
-    "action_needed": "Action", "link": "Link", "cohort_tags": "Cohorts", "kind": "Type",
+    "action_needed": "Action", "link": "Link", "cohort_tags": "Cohorts", "kind": "Type", "quota": "Quota",
 }
 
 
@@ -52,11 +53,17 @@ def fmt_value(value: object) -> str:
     return str(getattr(value, "value", value))
 
 
+def _short(value: object, limit: int = 160) -> str:
+    """fmt_value, cut down so a long 'details' field doesn't flood the chat."""
+    text = fmt_value(value)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
 def _item_lines(title, kind, source, deadline, action, cohort_tags) -> list[str]:
     lines = [f"<b>{esc(title)}</b>", f"{SOURCE_TAG[source]} · {esc(kind.value.title())}"]
     lines.append(f"⏰ {fmt_date(deadline)}")
     if action:
-        lines.append(f"👉 {esc(action)}")
+        lines.append(f"👉 {esc(_short(action, 200))}")
     if cohort_tags:
         lines.append(f"🎯 For: {esc(fmt_value(cohort_tags))}")
     return lines
@@ -93,9 +100,43 @@ def format_diff(match: MatchResult, item: Item) -> str:
              "", "What changed:"]
     for field, (old, new) in match.changes.items():
         label = FIELD_LABEL.get(field, field)
-        lines.append(f"• {label}: <s>{esc(fmt_value(old))}</s> → <b>{esc(fmt_value(new))}</b>")
+        lines.append(f"• {label}: <s>{esc(_short(old))}</s> → <b>{esc(_short(new))}</b>")
     lines += ["", "<b>Same item?</b>"]
     return "\n".join(lines)
+
+
+def format_locked_diff(match: MatchResult, item: Item) -> str:
+    """A non-publisher forwarded a newer version of a public listing."""
+    lines = [f"🔁 This looks like an update to a public listing: <b>{esc(item.title)}</b>", "", "What changed:"]
+    for field, (old, new) in match.changes.items():
+        lines.append(f"• {FIELD_LABEL.get(field, field)}: <s>{esc(_short(old))}</s> → <b>{esc(_short(new))}</b>")
+    lines += ["", "🔒 Only its publisher can change the public listing (to protect important details).",
+              "Send them your version, or keep your own private copy:"]
+    return "\n".join(lines)
+
+
+def format_suggestion(from_name: str, item: Item, changes: dict) -> str:
+    lines = [f"📨 <b>{esc(from_name)}</b> forwarded a newer version of your listing <b>{esc(item.title)}</b>:"]
+    for field, (old, new) in changes.items():
+        lines.append(f"• {FIELD_LABEL.get(field, field)}: <s>{esc(_short(old))}</s> → <b>{esc(_short(new))}</b>")
+    lines.append("\nIf it's right: /browse → ✏️ Edit on your listing (savers get a 🔔 update).")
+    return "\n".join(lines)
+
+
+def split_long(text: str, limit: int = 3900) -> list[str]:
+    """Telegram rejects messages over 4096 characters: split on line breaks."""
+    if len(text) <= limit:
+        return [text]
+    parts, current = [], ""
+    for line in text.split("\n"):
+        while len(line) > limit:                       # one giant line: hard cut
+            parts.append(line[:limit]); line = line[limit:]
+        if len(current) + len(line) + 1 > limit:
+            parts.append(current); current = ""
+        current = f"{current}\n{line}" if current else line
+    if current:
+        parts.append(current)
+    return parts
 
 
 def format_change_log(entries: list[ChangeLogEntry]) -> str:
@@ -110,17 +151,47 @@ def format_change_log(entries: list[ChangeLogEntry]) -> str:
 
 def format_update_notice(item: Item, match: MatchResult) -> str:
     """Sent to everyone else who saved the item."""
-    lines = [f"🔔 Update to <b>{esc(item.title)}</b> (on your list):"]
+    lines = [f"🔔 <b>Update</b> to something on your list: <b>{esc(item.title)}</b>"]
     for field, (old, new) in match.changes.items():
-        lines.append(f"• {FIELD_LABEL.get(field, field)}: {esc(fmt_value(old))} → <b>{esc(fmt_value(new))}</b>")
+        lines.append(f"• {FIELD_LABEL.get(field, field)}: <s>{esc(_short(old))}</s> → <b>{esc(_short(new))}</b>")
+    lines.append("\n/mylist to see your updated list.")
     return "\n".join(lines)
 
 
-def format_browse_item(item: Item, cohort_count: int, cohort: Cohort, already_saved: bool) -> str:
-    text = format_item(item)
+HIGH_DEMAND_SAVES = 10   # no quota set: show 🔥 High demand from this many saves
+
+
+def slots(n: int) -> str:
+    return f"{n} slot" if n == 1 else f"{n} slots"
+
+
+def demand_badge(item: Item, total_saves: int) -> str:
+    """Non-blocking demand signal. Saving is never limited — scholars decide for themselves."""
+    if item.quota is not None and total_saves > item.quota:
+        return f"⚠️ <b>Oversubscribed</b> ({total_saves} saved · {slots(item.quota)})"
+    if item.quota is not None:
+        return f"🎯 {total_saves} saved · {slots(item.quota)}"
+    if total_saves >= HIGH_DEMAND_SAVES:
+        return f"🔥 <b>High demand</b> ({total_saves} saved)"
+    return ""
+
+
+def format_browse_item(item: Item, cohort_count: int, cohort: Cohort, already_saved: bool,
+                       total_saves: int = 0, is_publisher: bool = False, is_new: bool = False) -> str:
+    text = ("🆕 <i>Newly shared by a TAISP member</i>\n" if is_new else "") + format_item(item)
+    if item.cohort_tags and cohort not in item.cohort_tags:
+        if all(tag.value > cohort.value for tag in item.cohort_tags):   # only LATER years
+            text += f"\n🌱 Start preparing — this is for {esc(fmt_value(item.cohort_tags))}"
+        else:
+            text += f"\nℹ️ Mainly for {esc(fmt_value(item.cohort_tags))}"
     text += f"\n👥 {cohort_count} in your cohort ({cohort.value}) saved this"
+    badge = demand_badge(item, total_saves)
+    if badge:
+        text += f"\n{badge}"
     if already_saved:
         text += "\n✅ On your list"
+    if is_publisher:
+        text += "\n📢 <i>You published this — only you can edit it</i>"
     return text
 
 
@@ -139,15 +210,133 @@ def format_saved_result(item: Item, clashes: list[Item], crunch: list[CrunchWeek
     return "\n".join(lines)
 
 
-def format_my_list(items: list[Item]) -> str:
+PUBLISH_PROMPT = (
+    "📢 <b>Publish to /browse</b>\n"
+    "Forward, paste or screenshot the opportunity or event you want to share with every TAISP scholar.\n\n"
+    "It goes on /browse only — not your /mylist (✅ Accept it there if you want it too). "
+    "Only you can edit it later.\n"
+    "<i>Shortcut: <code>/publish</code> followed by the text, or a photo captioned <code>/publish</code>.</i>\n"
+    "/cancel to stop."
+)
+
+
+def format_choice(extracted: ExtractedItem) -> str:
+    """Preview card for a new opportunity/event: nothing is saved until the user chooses."""
+    return (f"🔎 <b>Found an opportunity/event</b>\n\n{format_extracted(extracted)}\n\n"
+            "<b>Where should it go?</b>\n"
+            "• 📢 <b>Publish to /browse only</b> — share with all TAISP scholars, not on your list\n"
+            "• 💾 <b>Save to /mylist</b> — just for you (you can still 📢 share later)\n"
+            "• 📢 <b>Publish & Save</b> — both")
+
+
+def format_publish_result(item: Item, saved_too: bool, cohort_count: int, cohort: Cohort,
+                          clashes: list[Item], crunch: list[CrunchWeek]) -> str:
+    lines = [f"📢 <b>Published to /browse for all TAISP scholars!</b>", "", format_item(item),
+             f"👥 {cohort_count} in your cohort ({cohort.value}) saved this", ""]
+    if saved_too:
+        lines.append("💾 Also saved to your /mylist.")
+        if clashes:
+            lines += ["⚠️ <b>Clash!</b> Due within a day of:"]
+            lines += [f"• {esc(c.title)} ({fmt_date(c.deadline)})" for c in clashes]
+        for week in crunch:
+            if any(i.id == item.id for i in week.items):
+                lines.append(f"🔥 <b>Crunch week — {esc(week.week_label)}:</b> {esc(week.advice)}")
+    else:
+        lines.append("Not on your personal /mylist — tap <b>✅ Accept</b> below if you want it there.")
+    lines += ["🔒 Only you can change it: ✏️ Edit (or forward a newer version) and everyone who saved it gets a 🔔 update.",
+              "Limited slots? 🎯 Set Quota. Changed your mind? 🗑️ Unpublish."]
+    return "\n".join(lines)
+
+
+def format_published(item: Item, cohort_count: int, cohort: Cohort) -> str:
+    return (f"📢 <b>Published to /browse for all TAISP scholars!</b>\n\n{format_item(item)}\n"
+            f"👥 {cohort_count} in your cohort ({cohort.value}) saved this\n\n"
+            "It's no longer on your personal /mylist — tap <b>✅ Accept</b> below if you want it there too.\n"
+            "🔒 Only you can change it: ✏️ Edit (or forward a newer version) and everyone who saved it gets a 🔔 update.\n"
+            "Limited slots? 🎯 Set Quota. Changed your mind? 🗑️ Unpublish.")
+
+
+QUOTA_PROMPT = (
+    "🎯 How many slots does <b>{title}</b> have?{current}\n\n"
+    "Reply with a number like <code>3</code>, or <code>none</code> to remove the quota.\n"
+    "<i>Saving is never blocked — /browse just shows ⚠️ Oversubscribed when saves exceed the slots.</i>\n"
+    "/cancel to stop."
+)
+
+
+def format_quota_prompt(item: Item) -> str:
+    current = f"\nCurrently: {slots(item.quota)}." if item.quota else ""
+    return QUOTA_PROMPT.format(title=esc(item.title), current=current)
+
+
+def format_unpublished(item: Item, copies: int, kept: bool) -> str:
+    text = f"🗑️ <b>Unpublished</b> <s>{esc(item.title)}</s> — removed from /browse for everyone."
+    if kept:
+        text += "\nIt's still on your own /mylist."
+    if copies:
+        text += f"\n{copies} other scholar(s) who saved it keep their own private copy."
+    return text
+
+
+def format_my_list_header(items: list[Item], levels: dict[int, tuple[str, bool]]) -> str:
     if not items:
-        return "Your list is empty. Forward me anything to get started!"
-    lines = ["📋 <b>Your list</b> (grouped by source)"]
-    for source in Source:
-        group = [i for i in items if i.source == source]
-        if group:
-            lines.append(f"\n<b>{SOURCE_TAG[source]}</b>")
-            lines += [f"• {esc(i.title)} — {fmt_date(i.deadline)}" for i in group]
+        return "📋 Your list is empty (or everything is done 🎉). Forward me anything to add to it!"
+    counts = {level: sum(1 for lv, _ in levels.values() if lv == level) for level in BADGE}
+    by_source = {src: sum(1 for i in items if i.source == src) for src in Source}
+    sources = " · ".join(f"{SOURCE_TAG[src]} {n}" for src, n in by_source.items() if n)
+    return (f"📋 <b>Your list</b> — {len(items)} upcoming item(s), most important first\n"
+            f"{BADGE['HIGH']} {counts['HIGH']} · {BADGE['MEDIUM']} {counts['MEDIUM']} · {BADGE['LOW']} {counts['LOW']}\n"
+            f"{sources}\n\n"
+            "Under each item: <b>🔼 Priority</b> · <b>✏️ Edit</b> · <b>📎 Original Message</b> (the message you sent) · "
+            "<b>✅ Done / Delete</b>")
+
+
+def format_my_list_item(item: Item, level: str, overridden: bool) -> str:
+    who = " (set by you)" if overridden else ""
+    return f"{BADGE[level]}{who}\n{format_item(item)}"
+
+
+def _edit_template(title: str, deadline: datetime | None) -> str:
+    date = f"{deadline:%Y-%m-%d %H:%M}" if deadline else "-"
+    return f"<code>{esc(title)} | {date}</code>"
+
+
+def format_edit_prompt(item: Item) -> str:
+    """Shown after tapping ✏️ Edit: current values + how to reply."""
+    details = esc(_short(item.details, 400)) if item.details else "—"
+    return (
+        f"✏️ <b>Editing</b>\n\n"
+        f"<b>Title:</b> {esc(item.title)}\n"
+        f"<b>Deadline:</b> {fmt_date(item.deadline)}\n"
+        f"<b>Details:</b> {details}\n"
+        f"<b>Action:</b> {esc(_short(item.action_needed, 200)) if item.action_needed else '—'}\n"
+        + (f"<b>Quota:</b> {slots(item.quota)}\n" if item.quota else "")
+        + "\n"
+        f"Tap to copy, then change it:\n{_edit_template(item.title, item.deadline)}\n\n"
+        f"{EDIT_FORMATS}"
+    )
+
+
+def format_edit_done(item: Item, changes: dict, level: str | None) -> str:
+    lines = ["✅ <b>Saved your edit</b>"]
+    for field, (old, new) in changes.items():
+        lines.append(f"• {FIELD_LABEL.get(field, field)}: <s>{esc(_short(old))}</s> → <b>{esc(_short(new))}</b>")
+    lines += ["", format_my_list_item(item, level, overridden=False) if level else format_item(item)]
+    return "\n".join(lines)
+
+
+def format_daily_reminder(items: list[Item], levels: dict[int, tuple[str, bool]], window_days: int) -> str:
+    """Daily reminder, sorted by priority then deadline (built by the bot so it can use
+    each user's own priority overrides)."""
+    if not items:
+        return f"☀️ <b>Daily reminder</b>\nNothing due in the next {window_days} days. 🎉"
+    lines = [f"☀️ <b>Daily reminder</b> — due in the next {window_days} days (+ your 🔴 High items this week):"]
+    for item in items:
+        level = levels[item.id][0]
+        lines.append(f"{BADGE[level][0]} {SOURCE_TAG[item.source].split()[0]} <b>{esc(item.title)}</b> — {fmt_date(item.deadline)}")
+        if item.action_needed:
+            lines.append(f"     👉 {esc(item.action_needed.splitlines()[0])}")
+    lines.append("\n/mylist to tick things off.")
     return "\n".join(lines)
 
 
@@ -163,7 +352,7 @@ WELCOME = (
     "👋 Welcome to <b>TAISP Deadline Sniper</b>!\n\n"
     "Forward me anything — Telegram messages, poster photos, emails, NTULearn pages — "
     "and I'll sort it into one list with reminders.\n\n"
-    "First, which cohort are you in?"
+    "First, which cohort are you in? (After this, /help shows the guide anytime.)"
 )
 
 ASK_SENIOR_OPT_IN = (
@@ -171,21 +360,35 @@ ASK_SENIOR_OPT_IN = (
     "events or opportunities you've done (exchange, internships, masterclasses)."
 )
 
-FIX_INSTRUCTIONS = (
-    "✏️ Send the correct title and deadline in this format:\n"
-    "<code>Title ; 5 Dec 2026 18:00</code>\n"
-    "(time is optional, e.g. <code>Hall dinner sign-up ; 5 Dec</code>)\n"
-    "or /cancel."
+EDIT_FORMATS = (
+    "Reply in either format:\n"
+    "• <code>Title | 2026-12-05 14:00 | Details</code>\n"
+    "   (leave a part as <code>-</code> to keep it; details are optional)\n"
+    "• or only what changes, one per line:\n"
+    "   <code>title: SC1303 Quiz 2 (15%)</code>\n"
+    "   <code>date: 5 Dec 14:00</code>   ·   <code>time: 2pm</code>   ·   <code>date: none</code>\n"
+    "   <code>details: Online, open book</code>   ·   <code>action: Revise ch 1–3</code>\n"
+    "   <code>quota: 3</code> (slots, for items you publish)\n"
+    "No time = 11:59 PM that day. /cancel to stop."
 )
 
+FIX_INSTRUCTIONS = "✏️ <b>Fix it</b>\n\n" + EDIT_FORMATS
+
+# The ONE "How to use me" guide: shown at the end of /start onboarding AND by /help.
 HELP = (
     "<b>How to use me</b>\n"
-    "• Forward or paste any message, or send a photo of a poster\n"
-    "• /mylist — your sorted list\n"
-    "• /browse — public TAISP opportunities &amp; events\n"
-    "• /digest_now — get your daily + weekly digest now\n"
+    "• Forward or paste any message, email, or screenshot/poster\n"
+    "• /mylist — your list, most important first "
+    "(🔼 Priority · ✏️ Edit · 📎 Original Message · ✅ Done)\n"
+    "• /browse — public TAISP opportunities &amp; events (➕ Accept · 🙋 Ask a senior)\n"
+    "• /publish — share an opportunity or event with every TAISP scholar on /browse "
+    "(only you, the publisher, can edit it)\n"
+    "• /reminders_now — ☀️ <b>daily</b> urgent reminder: what's due in the next 3 days, by priority\n"
+    "• /digest_now — 📅 <b>weekly</b> digest: Relevant now vs Start preparing for your cohort\n"
     "• /start — change cohort / senior setting\n"
-    "• /cancel — stop what you're doing"
+    "• /help — show this guide again\n"
+    "• /cancel — stop what you're doing\n\n"
+    "<i>Automatic: ☀️ daily reminder at 8:00 AM, 📅 weekly digest on Sundays.</i>"
 )
 
 
@@ -213,6 +416,13 @@ def confirm_buttons() -> InlineKeyboardMarkup:
     ]])
 
 
+def locked_update_buttons() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("📨 Send to publisher", callback_data="same:suggest"),
+        InlineKeyboardButton("➕ Save my own copy", callback_data="same:no"),
+    ]])
+
+
 def same_item_buttons() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[
         InlineKeyboardButton("✅ Yes, update it", callback_data="same:yes"),
@@ -220,9 +430,48 @@ def same_item_buttons() -> InlineKeyboardMarkup:
     ]])
 
 
-def browse_buttons(item: Item, already_saved: bool) -> InlineKeyboardMarkup:
+def browse_buttons(item: Item, already_saved: bool, is_publisher: bool = False) -> InlineKeyboardMarkup:
+    # ✅ Accept is ALWAYS offered when it isn't on your list yet — quota/demand never block it.
     row = []
     if not already_saved:
-        row.append(InlineKeyboardButton("➕ Accept", callback_data=f"acc:{item.id}"))
+        row.append(InlineKeyboardButton("✅ Accept", callback_data=f"acc:{item.id}"))
     row.append(InlineKeyboardButton("🙋 Ask a senior", callback_data=f"ask:{item.id}"))
-    return InlineKeyboardMarkup([row])
+    rows = [row]
+    if is_publisher:
+        rows.append([
+            InlineKeyboardButton("🎯 Set Quota", callback_data=f"quota:{item.id}"),
+            InlineKeyboardButton("✏️ Edit", callback_data=f"edit:{item.id}"),
+        ])
+        rows.append([InlineKeyboardButton("🗑️ Unpublish", callback_data=f"unpub:{item.id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def choice_buttons(token: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📢 Publish to /browse only", callback_data=f"ch:pub:{token}")],
+        [InlineKeyboardButton("💾 Save to /mylist", callback_data=f"ch:save:{token}")],
+        [InlineKeyboardButton("📢 Publish & Save", callback_data=f"ch:both:{token}")],
+    ])
+
+
+def share_button(item: Item) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("📢 Share to Public /browse", callback_data=f"pub:{item.id}")]])
+
+
+def my_list_buttons(item: Item, level: str, has_original: bool = False) -> InlineKeyboardMarkup:
+    second_row = [InlineKeyboardButton("✅ Done / Delete", callback_data=f"del:{item.id}")]
+    if has_original:
+        second_row.insert(0, InlineKeyboardButton("📎 Original Message", callback_data=f"orig:{item.id}"))
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(f"🔼 Priority: {BADGE[level].split()[1]}", callback_data=f"pri:{item.id}"),
+            InlineKeyboardButton("✏️ Edit", callback_data=f"edit:{item.id}"),
+        ],
+        second_row,
+    ])
+
+
+def more_button(next_page: int, total_pages: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(f"➡️ More ({next_page + 1}/{total_pages})", callback_data=f"page:{next_page}"),
+    ]])

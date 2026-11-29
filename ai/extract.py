@@ -52,14 +52,18 @@ def _image_mime_type(data: bytes) -> str:
 
 def extract(text: str | None = None, image_bytes: bytes | None = None) -> ExtractedItem:
     """Extract one item from announcement text, an image, or both."""
-    contents = []
-    if text and text.strip():
-        contents.append(types.Part.from_text(text=json.dumps({"announcement": text}, ensure_ascii=False)))
+    has_text = bool(text and text.strip())
+    if not has_text and image_bytes is None:
+        raise ValueError("Supply announcement text or an image to extract an item.")
+    # "today" lets Gemini (and _cutoff_day) work out a missing year, e.g. "5 November".
+    payload = {"today": f"{datetime.now(SGT):%A %d %B %Y} (Singapore time)"}
+    if has_text:
+        # With a photo, the text is the user's own caption about their screenshot.
+        payload["user_caption" if image_bytes is not None else "announcement"] = text
+    contents = [types.Part.from_text(text=json.dumps(payload, ensure_ascii=False))]
     if image_bytes is not None:
         mime_type = _image_mime_type(image_bytes)
         contents.append(types.Part.from_bytes(data=image_bytes, mime_type=mime_type))
-    if not contents:
-        raise ValueError("Supply announcement text or an image to extract an item.")
 
     return generate_json(
         contents,
@@ -93,13 +97,33 @@ def _cutoff_clock(value: str) -> str | None:
     return {"midnight": "00:00:00", "noon": "12:00:00"}.get(value.casefold().strip())
 
 
-def _cutoff_day(value: str) -> CalendarDate | None:
+def _cutoff_day(value: str, today: CalendarDate | None = None) -> CalendarDate | None:
     value = re.sub(r"\s+", " ", value.strip())
-    for pattern in ("%Y-%m-%d", "%d %B %Y", "%d %b %Y", "%B %d, %Y", "%b %d, %Y"):
+    value = re.sub(r"(\d)(st|nd|rd|th)\b", r"\1", value, flags=re.IGNORECASE)        # 5th -> 5
+    value = re.sub(r"^(mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?,? ", "", value, flags=re.IGNORECASE)  # "Thu, "
+    value = value.replace(",", ", ").replace(" ,", ",")
+    value = re.sub(r"\s+", " ", value)
+    for pattern in ("%Y-%m-%d", "%d %B %Y", "%d %b %Y", "%B %d, %Y", "%b %d, %Y", "%d %b, %Y", "%d %B, %Y"):
         try:
             return datetime.strptime(value, pattern).date()
         except ValueError:
             continue
+    # No year stated ("5 November"): use this year, unless that is more than 30 days
+    # ago, in which case it must mean next year (e.g. "5 Jan" read in December).
+    for pattern in ("%d %B", "%d %b", "%B %d", "%b %d"):
+        try:
+            parsed = datetime.strptime(f"{value} 2000", f"{pattern} %Y")  # 2000 allows 29 Feb
+        except ValueError:
+            continue
+        today = today or datetime.now(SGT).date()
+        for year in (today.year, today.year + 1):
+            try:
+                candidate = parsed.date().replace(year=year)
+            except ValueError:          # 29 Feb in a non-leap year
+                continue
+            if candidate >= today - timedelta(days=30):
+                return candidate
+        return None
     # An unambiguous US-style portal date, e.g. 11/13/26.
     match = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{2}|\d{4})", value)
     if match and int(match[2]) > 12:
@@ -176,15 +200,85 @@ def _parse_item(data: dict, text: str | None, has_image: bool) -> ExtractedItem:
                 and _cutoff_clock(time) == parsed.strftime("%H:%M:%S")
             ):
                 data["deadline"] = parsed.astimezone(SGT)
+        if data["deadline"] is None:
+            data["deadline"], assumed_time = _date_only_deadline(
+                data["kind"], date, time, evidence, grounded, bool(cutoff),
+            )
+            if data["deadline"] is not None and assumed_time:
+                note = "Time not stated - reminder set for the end of that day."
+                data["details"] = f"{data['details']} {note}".strip()
         if data["deadline"] is None and (date or time or excerpt or deadline is not None):
             confidence = min(confidence, CONFIDENCE_THRESHOLD - 0.01)
             if grounded and cutoff and evidence not in _normalise_evidence(data["details"]):
                 data["details"] = f"{data['details']} Stated cutoff: {excerpt.strip()}".strip()
         data["confidence"] = float(confidence)
+        _polish_title(data, text)
         return ExtractedItem(**data)
     except (ValueError, TypeError, OverflowError):
         raise GeminiError("Gemini returned an invalid extraction. Please try again.",
                           category="invalid_response", stage="extraction_fields") from None
+
+
+# Switching from a cutoff clause to an event schedule: a clock after this belongs to the event.
+SCHEDULE_SWITCH = r"\b(event|workshop|session|talk)\s*(?::|starts|begins|takes place|time|date)|[;!?]"
+MODULE_CODE = re.compile(r"\b([A-Z]{2,3}\d{4}[A-Z]?)\b")
+WEIGHTAGE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d+)?)\s?%")
+
+
+def _date_only_deadline(
+    kind: Kind, date: str, time: str, evidence: str, grounded: bool, has_cutoff_label: bool,
+) -> tuple[datetime | None, bool]:
+    """Fallback when the strict check above found no full date + time.
+
+    Accepts a verbatim date even without a time or year, so "Exam on 5 November"
+    still becomes a deadline. EXAM and EVENT dates count on their own; other kinds
+    still need a cutoff label ("due", "deadline", "register by"...).
+    Returns (deadline, time_was_assumed). A missing time becomes 23:59 that day.
+    """
+    if not (grounded and date.strip()):
+        return None, False
+    if kind not in (Kind.EXAM, Kind.EVENT) and not has_cutoff_label:
+        return None, False
+    date_text = _normalise_evidence(date)
+    date_start = evidence.find(date_text)
+    day = _cutoff_day(date)
+    if date_start < 0 or day is None:
+        return None, False
+
+    clock = None
+    if time.strip():
+        found = re.search(r"(?<![\w:])" + re.escape(_normalise_evidence(time)) + r"(?![\w:])", evidence)
+        if found:
+            if found.start() >= date_start:
+                between = evidence[date_start + len(date_text):found.start()]
+            else:
+                between = evidence[found.end():date_start]
+            # Don't borrow an event's start time for a registration cutoff.
+            if kind is Kind.EXAM or not re.search(SCHEDULE_SWITCH, between):
+                clock = _cutoff_clock(time)
+    if clock is None:
+        return datetime(day.year, day.month, day.day, 23, 59, tzinfo=SGT), True
+    hour, minute, second = (int(part) for part in clock.split(":"))
+    return datetime(day.year, day.month, day.day, hour, minute, second, tzinfo=SGT), False
+
+
+def _polish_title(data: dict, text: str | None) -> None:
+    """Coursework/exams: make sure the title has the module code and weightage,
+    e.g. "Quiz for Part III" + caption "SC1303 ... worth 15%" -> "SC1303 Quiz for Part III (15%)"."""
+    if data["kind"] not in (Kind.ASSIGNMENT, Kind.EXAM):
+        return
+    places = [data["title"], data["org_or_module"], text or "", data["details"]]
+    code = next((m.group(1) for place in places if (m := MODULE_CODE.search(place.upper()))), None)
+    if code and code not in data["title"].upper():
+        data["title"] = f"{code} {data['title']}"
+    if code and not data["org_or_module"]:
+        data["org_or_module"] = code
+    weight = next((m.group(1) for place in (text or "", data["details"], data["title"])
+                   if (m := WEIGHTAGE.search(place))), None)
+    if weight and "%" not in data["title"]:
+        data["title"] = f"{data['title']} ({weight}%)"
+    if weight and f"{weight}%" not in data["details"]:
+        data["details"] = f"{data['details']} Weightage: {weight}%.".strip()
 
 
 def fake_extract(text: str | None = None, image_bytes: bytes | None = None) -> ExtractedItem:
