@@ -78,6 +78,8 @@ def _normalise_evidence(value: str) -> str:
 
 
 def _cutoff_clock(value: str) -> str | None:
+    # A range like "2pm-4pm" or "10:00 am to 1:00 pm": the START time matters for reminders.
+    value = re.split(r"\s*(?:-|–|—|\bto\b|\buntil\b)\s*", value.strip(), maxsplit=1)[0] or value
     match = re.fullmatch(
         r"(\d{1,2})(?:[:.](\d{2})(?::(\d{2}))?)?\s*(am|pm|a\.m\.|p\.m\.)",
         value.casefold().strip(),
@@ -97,13 +99,24 @@ def _cutoff_clock(value: str) -> str | None:
     return {"midnight": "00:00:00", "noon": "12:00:00"}.get(value.casefold().strip())
 
 
-def _cutoff_day(value: str, today: CalendarDate | None = None) -> CalendarDate | None:
+def _cutoff_day(value: str, today: CalendarDate | None = None,
+                hint: CalendarDate | None = None) -> CalendarDate | None:
+    """Verbatim date text -> date. `hint` is Gemini's own reading of the date, used only
+    to settle an ambiguous numeric date like 05/11/2026."""
     value = re.sub(r"\s+", " ", value.strip())
     value = re.sub(r"(\d)(st|nd|rd|th)\b", r"\1", value, flags=re.IGNORECASE)        # 5th -> 5
     value = re.sub(r"^(mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?,? ", "", value, flags=re.IGNORECASE)  # "Thu, "
+    value = re.sub(r"\s*\([^)]*\)\s*$", "", value)                     # "5 Dec 2026 (Sat)"
+    value = re.sub(r"(\d)-([A-Za-z]{3,})-(\d)", r"\1 \2 \3", value)       # "5-Dec-2026"
+    value = re.sub(r"^(\d{1,2})\s*[-–]\s*\d{1,2}(?=\s+[A-Za-z])", r"\1", value)  # "5-7 Dec" -> first day
     value = value.replace(",", ", ").replace(" ,", ",")
     value = re.sub(r"\s+", " ", value)
-    for pattern in ("%Y-%m-%d", "%d %B %Y", "%d %b %Y", "%B %d, %Y", "%b %d, %Y", "%d %b, %Y", "%d %B, %Y"):
+    today = today or datetime.now(SGT).date()
+    relative = _relative_day(value, today, hint)
+    if relative is not None:
+        return relative
+    for pattern in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%d %B %Y", "%d %b %Y", "%B %d, %Y", "%b %d, %Y",
+                    "%d %b, %Y", "%d %B, %Y", "%B %d %Y", "%b %d %Y"):
         try:
             return datetime.strptime(value, pattern).date()
         except ValueError:
@@ -115,7 +128,6 @@ def _cutoff_day(value: str, today: CalendarDate | None = None) -> CalendarDate |
             parsed = datetime.strptime(f"{value} 2000", f"{pattern} %Y")  # 2000 allows 29 Feb
         except ValueError:
             continue
-        today = today or datetime.now(SGT).date()
         for year in (today.year, today.year + 1):
             try:
                 candidate = parsed.date().replace(year=year)
@@ -124,11 +136,65 @@ def _cutoff_day(value: str, today: CalendarDate | None = None) -> CalendarDate |
             if candidate >= today - timedelta(days=30):
                 return candidate
         return None
-    # An unambiguous US-style portal date, e.g. 11/13/26.
-    match = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{2}|\d{4})", value)
-    if match and int(match[2]) > 12:
-        return datetime.strptime(value, "%m/%d/%y" if len(match[3]) == 2 else "%m/%d/%Y").date()
+    # Numeric dates: 30/11/2026, 30-11-26, 30.11.2026 (Singapore day-first) or a
+    # US-style portal date such as 11/13/26. If both readings are valid (05/11/2026),
+    # trust Gemini's reading of the context (hint), otherwise day-first.
+    match = re.fullmatch(r"(\d{1,2})[/.-](\d{1,2})[/.-](\d{2}|\d{4})", value)
+    if match:
+        first, second, year = int(match[1]), int(match[2]), int(match[3])
+        year += 2000 if year < 100 else 0
+        options = []
+        for day, month in ((first, second), (second, first)):    # day-first, then US
+            try:
+                options.append(CalendarDate(year, month, day))
+            except ValueError:
+                continue
+        if not options:
+            return None
+        if hint in options:
+            return hint
+        return options[0]
+    # Numeric without a year: "5/12" (day-first; Gemini's hint settles 5/12 vs 12/5).
+    match = re.fullmatch(r"(\d{1,2})[/.](\d{1,2})", value)
+    if match:
+        first, second = int(match[1]), int(match[2])
+        options = []
+        for day, month in ((first, second), (second, first)):
+            for year in (today.year, today.year + 1):
+                try:
+                    candidate = CalendarDate(year, month, day)
+                except ValueError:
+                    continue
+                if candidate >= today - timedelta(days=30):
+                    options.append(candidate)
+                    break
+        if hint in options:
+            return hint
+        return options[0] if options else None
     return None
+
+
+WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+def _relative_day(value: str, today: CalendarDate, hint: CalendarDate | None) -> CalendarDate | None:
+    """'today', 'tonight', 'tomorrow', 'Friday', 'this Friday', 'next Friday' (Singapore time)."""
+    text = value.strip().lower().rstrip(".")
+    if text in ("today", "tonight", "later today", "this evening"):
+        return today
+    if text in ("tomorrow", "tmr", "tmrw"):
+        return today + timedelta(days=1)
+    match = re.fullmatch(r"(this |next |coming |this coming )?(mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)[a-z]*", text)
+    if not match:
+        return None
+    weekday = next(i for i, name in enumerate(WEEKDAYS) if name.startswith(match[2][:3]))
+    upcoming = today + timedelta(days=(weekday - today.weekday()) % 7)       # today counts
+    # "next Friday" is ambiguous (this coming one, or the one after): Gemini's hint decides,
+    # otherwise the one in NEXT week.
+    if (match[1] or "").strip() == "next":
+        options = [upcoming + timedelta(days=7), upcoming] if upcoming != today else [upcoming + timedelta(days=7)]
+        return hint if hint in options else options[0]
+    return upcoming
 
 
 def _parse_item(data: dict, text: str | None, has_image: bool) -> ExtractedItem:
@@ -196,13 +262,13 @@ def _parse_item(data: dict, text: str | None, has_image: bool) -> ExtractedItem:
                     r"\b(event|workshop|session|talk)\s*(?::|starts|begins|takes place|time|date)|[;!?]",
                     between,
                 ))
-                and _cutoff_day(date) == parsed.date()
+                and _cutoff_day(date, hint=parsed.date()) == parsed.date()
                 and _cutoff_clock(time) == parsed.strftime("%H:%M:%S")
             ):
                 data["deadline"] = parsed.astimezone(SGT)
         if data["deadline"] is None:
             data["deadline"], assumed_time = _date_only_deadline(
-                data["kind"], date, time, evidence, grounded, bool(cutoff),
+                data["kind"], date, time, evidence, grounded, bool(cutoff), _gemini_day(deadline),
             )
             if data["deadline"] is not None and assumed_time:
                 note = "Time not stated - reminder set for the end of that day."
@@ -225,8 +291,17 @@ MODULE_CODE = re.compile(r"\b([A-Z]{2,3}\d{4}[A-Z]?)\b")
 WEIGHTAGE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d+)?)\s?%")
 
 
+def _gemini_day(deadline: object) -> CalendarDate | None:
+    """The calendar date in Gemini's ISO deadline, if it sent a valid one (used as a hint)."""
+    try:
+        return datetime.fromisoformat(deadline).date() if isinstance(deadline, str) else None
+    except ValueError:
+        return None
+
+
 def _date_only_deadline(
     kind: Kind, date: str, time: str, evidence: str, grounded: bool, has_cutoff_label: bool,
+    hint: CalendarDate | None = None,
 ) -> tuple[datetime | None, bool]:
     """Fallback when the strict check above found no full date + time.
 
@@ -241,7 +316,7 @@ def _date_only_deadline(
         return None, False
     date_text = _normalise_evidence(date)
     date_start = evidence.find(date_text)
-    day = _cutoff_day(date)
+    day = _cutoff_day(date, hint=hint)
     if date_start < 0 or day is None:
         return None, False
 

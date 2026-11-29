@@ -219,8 +219,8 @@ def _self_test() -> None:
         caption = "SC1303 Exam on 5 November worth 15%"
         with (
             patch("ai.extract.generate_json", side_effect=lambda *args, validate: validate(response)),
-            patch("ai.extract._cutoff_day", side_effect=lambda value, today=None: _real_cutoff_day(
-                value, today=datetime.fromisoformat("2026-10-20").date())),
+            patch("ai.extract._cutoff_day", side_effect=lambda value, today=None, hint=None: _real_cutoff_day(
+                value, today=datetime.fromisoformat("2026-10-20").date(), hint=hint)),
         ):
             item = extract(text=caption, image_bytes=b"\x89PNG\r\n\x1a\n" + b"\0" * 4 + b"IHDR" + b"\0" * 17)
         assert item.title == "SC1303 Quiz for Part III (15%)", item.title
@@ -230,6 +230,45 @@ def _self_test() -> None:
         # Missing year: a date long past this year means next year.
         assert _real_cutoff_day("5 Jan", today=datetime.fromisoformat("2026-12-20").date()).year == 2027
         assert _real_cutoff_day("Thu, 5th November", today=datetime.fromisoformat("2026-11-01").date()).isoformat() == "2026-11-05"
+
+    def numeric_dates() -> None:
+        # Bug report: "There is a SC1303 Exam on 30/11/2026 9am, weightage is 15%."
+        text = "There is a SC1303 Exam on 30/11/2026 9am, weightage is 15%."
+        response = dict(
+            title="SC1303 Exam", kind="EXAM", source="NTU", org_or_module="SC1303",
+            details="Weightage: 15%.", action_needed="Attend the exam", link="", cohort_tags=[],
+            confidence=0.9, deadline="2026-11-30T09:00:00+08:00", cutoff_date="30/11/2026",
+            cutoff_time="9am", cutoff_excerpt="SC1303 Exam on 30/11/2026 9am", source_evidence="",
+        )
+        for gemini_deadline in ("2026-11-30T09:00:00+08:00", None):     # with and without Gemini's ISO date
+            with patch("ai.extract.generate_json",
+                       side_effect=lambda *a, validate: validate(response | {"deadline": gemini_deadline})):
+                item = extract(text)
+            assert item.deadline is not None and item.deadline.isoformat() == "2026-11-30T09:00:00+08:00", item.deadline
+            assert item.confidence >= 0.7 and item.title == "SC1303 Exam (15%)", (item.confidence, item.title)
+        day = lambda value, hint=None: _real_cutoff_day(value, hint=hint).isoformat()
+        assert day("30-11-26") == day("30.11.2026") == "2026-11-30"
+        assert day("11/13/26") == "2026-11-13"                         # unambiguous US portal date
+        assert day("05/11/2026") == "2026-11-05"                       # ambiguous -> Singapore day-first
+        assert day("05/11/2026", hint=datetime(2026, 5, 11).date()) == "2026-05-11"  # Gemini's context wins
+        assert _real_cutoff_day("31/02/2026") is None
+        # More real-world formats (reference "today" = Sunday 29 Nov 2026).
+        sunday = datetime(2026, 11, 29).date()
+        cases = {
+            "5/12": "2026-12-05", "Friday 5/12": "2026-12-05", "5-Dec-2026": "2026-12-05",
+            "2026/12/05": "2026-12-05", "5 Dec 2026 (Sat)": "2026-12-05", "5-7 Dec 2026": "2026-12-05",
+            "Dec 5 2026": "2026-12-05", "today": "2026-11-29", "tonight": "2026-11-29",
+            "tomorrow": "2026-11-30", "Friday": "2026-12-04", "this Friday": "2026-12-04",
+            "next Friday": "2026-12-11", "Sunday": "2026-11-29",
+        }
+        for text, expected in cases.items():
+            got = _real_cutoff_day(text, today=sunday)
+            assert got is not None and got.isoformat() == expected, (text, got)
+        assert _real_cutoff_day("next Friday", today=sunday, hint=datetime(2026, 12, 4).date()).isoformat() == "2026-12-04"
+        for vague in ("Week 10", "end of the month", "December 2026"):
+            assert _real_cutoff_day(vague, today=sunday) is None, vague   # too vague: ask the user
+        from ai.extract import _cutoff_clock
+        assert _cutoff_clock("2pm-4pm") == "14:00:00" and _cutoff_clock("10:00 am to 1:00 pm") == "10:00:00"
 
     def safe_diagnostics() -> None:
         private = "private provider message"
@@ -269,6 +308,7 @@ def _self_test() -> None:
         ("Ranked shortlist limit", shortlist_limit),
         ("Deadline and source evidence", deadline_and_source_evidence),
         ("Exam caption, date without year/time, and clean title", exam_caption_and_title),
+        ("Numeric dates like 30/11/2026 9am", numeric_dates),
         ("Safe Gemini diagnostics", safe_diagnostics),
     )
     failures = 0

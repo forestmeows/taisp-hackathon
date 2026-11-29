@@ -60,7 +60,8 @@ a time when that is all the source states; the app then schedules it for the
 end of that day. Never fill in midnight, 23:59, or 23:59:59 by convention. Report the complete deadline in ISO 8601 using the
 clock and UTC offset of the source so Python can verify it before conversion.
 Interpret local times in NTU or Singapore notices as Singapore
-time unless another timezone is stated. If the time or year is missing, set deadline to null but still
+time unless another timezone is stated. Copy relative dates verbatim too ("tomorrow", "this Friday", "next Monday") and,
+using "today", give your reading of them in deadline. If the time or year is missing, set deadline to null but still
 copy cutoff_date (and cutoff_time if any): the app works out the year from
 "today" and verifies the pieces. If the date itself is ambiguous, use null and
 preserve the stated parts in details. Do not infer a time from a date, or a

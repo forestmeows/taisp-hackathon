@@ -98,7 +98,11 @@ def parse_date(text: str, now: datetime | None = None) -> datetime:
                     break
             break
     if day is None:
-        raise EditError(f"I couldn't read the date “{text}”. Try 2026-12-05 or 5 Dec 14:00.")
+        # Same understanding as the AI side: 'tomorrow', 'next Fri', '5-Dec-2026', '2026/12/05', '5/12'...
+        from ai.extract import _cutoff_day
+        day = _cutoff_day(text, today=now.date())
+    if day is None:
+        raise EditError(f"I couldn't read the date “{text}”. Try 2026-12-05, 5 Dec 14:00 or tomorrow 2pm.")
     return datetime.combine(day, clock or time(23, 59), tzinfo=SGT)
 
 
