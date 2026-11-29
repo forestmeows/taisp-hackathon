@@ -1,9 +1,11 @@
-"""Fictional demo data. Owner: Dev 2.
+"""User-supplied examples with shifted demo dates. Owner: Dev 2.
 
 Run explicitly with: python -m data.seed
 This replaces ALL records in DB_PATH (default: bot.db); stop the bot first.
 Importing this module does not open or change a database.
 Dates are relative to the current SGT date, not real opportunity deadlines.
+Original screenshots/PDFs are not changed or needed to run this seed.
+Accounts and the Berkeley/masterclass/ACI examples remain fictional.
 """
 
 import sqlite3
@@ -69,81 +71,133 @@ def _add_item(
 def _add_public_items(
     connection: sqlite3.Connection, today: datetime, stamp: str,
 ) -> dict[str, int]:
-    """Ten opportunities plus two events, keyed by stable names for linking."""
+    """Adapt uploaded examples while retaining three fictional cohort scenarios."""
     next_monday = today + timedelta(days=7 - today.weekday())
-    # key, title, source, audience, due date, organisation, next action
+    # key, title, audience, demo deadline, organisation, action, provenance.
+    # Missing original deadlines are deliberately assigned DEMO dates, not inferred.
     opportunities = [
-        ('berkeley', 'Y3 Berkeley exchange', Source.TAISP, [Cohort.Y3],
-         next_monday + timedelta(days=2), 'TAISP', 'Draft the exchange essay'),
-        ('internship', 'AI internship application', Source.NTU, [Cohort.Y2, Cohort.Y3],
-         today + timedelta(days=10), 'Demo AI Lab', 'Prepare a CV and apply'),
-        ('research', 'Undergraduate AI research', Source.NTU, [Cohort.Y1, Cohort.Y2],
-         today + timedelta(days=14), 'Demo Research Lab', 'Prepare a research interest statement'),
-        ('hackathon', 'Student AI hackathon', Source.NTU, [],
-         today + timedelta(days=5), 'Demo Computing Club', 'Form a team'),
-        ('scholarship', 'AI leadership scholarship', Source.TAISP, [Cohort.Y2, Cohort.Y3],
-         today + timedelta(days=21), 'Demo Scholarship Office', 'Draft a personal statement'),
-        ('mentorship', 'AI career mentorship', Source.TAISP, [],
-         today + timedelta(days=2), 'Demo Alumni Network', 'Submit a mentoring interest form'),
-        ('hall_grant', 'NHC community project grant', Source.NHC, [],
-         today + timedelta(days=7), 'Demo NHC Committee', 'Write a project proposal'),
-        ('conference', 'Student conference travel grant', Source.NTU, [Cohort.Y3, Cohort.Y4],
-         today + timedelta(days=28), 'Demo Conference Office', 'Prepare a travel budget'),
-        ('startup', 'Student startup challenge', Source.NTU, [],
-         today + timedelta(days=18), 'Demo Enterprise Club', 'Draft a pitch'),
-        ('summer_school', 'AI summer school', Source.TAISP, [Cohort.Y1, Cohort.Y2],
-         today + timedelta(days=35), 'Demo Summer School', 'Prepare a statement of interest'),
+        ('berkeley', 'Y3 Berkeley exchange', [Cohort.Y3],
+         (today + timedelta(days=365)).replace(hour=23, minute=59),
+         'TAISP', 'Draft the exchange essay',
+         'Fictional cohort example one year ahead; excluded from the one-month digest.'),
+        ('internship', 'MPA Global Internship Award', [],
+         (next_monday + timedelta(days=2)).replace(hour=23, minute=59),
+         'Maritime and Port Authority of Singapore',
+         'Check eligibility (bonded scholarship holders excluded) before applying',
+         'NTU Internship Opportunity.pdf: programme May-Oct 2027, 12 weeks. '
+         'Source eligibility: Singapore citizen/PR and a full-time student at the listed '
+         'local universities; bonded scholarship holders are not eligible. '
+         'An application deadline was not confirmed; the displayed deadline is demo-only.'),
+        ('marine_hackathon', 'Marine Spatial Hackathon', [],
+         (today + timedelta(days=12)).replace(hour=23, minute=59),
+         'Maritime and Port Authority of Singapore', 'Prepare the hackathon submission',
+         'NTU Internship Opportunity.pdf: original submission date 28 Feb 2027; '
+         'no exact cutoff time confirmed. Demo date/time assigned.'),
+        ('geospatial', 'ASEAN Geospatial Challenge', [],
+         (today + timedelta(days=20)).replace(hour=23, minute=59),
+         'Singapore Land Authority', 'Form a team and register',
+         'NTU Internship Opportunity.pdf: original registration deadline 8 Jan 2027, '
+         '23:59 SGT. Registration date shifted for the demo.'),
+        ('flying_machine', 'Singapore Amazing Flying Machine Competition', [],
+         (today + timedelta(days=45)).replace(hour=17),
+         'Singapore Amazing Flying Machine Competition', 'Register for early-bird pricing',
+         'NTU Internship Opportunity.pdf: original early-bird cutoff 15 Jan 2027, '
+         '17:00. This is a pricing cutoff, not a confirmed final registration deadline.'),
     ]
     item_ids = {}
-    for key, title, source, cohorts, due_date, organisation, action in opportunities:
+    for key, title, cohorts, deadline, organisation, action, details in opportunities:
         item_ids[key] = _add_item(connection, ExtractedItem(
-            title=f'[DEMO] {title}', kind=Kind.OPPORTUNITY, source=source,
-            deadline=due_date.replace(hour=23, minute=59),
-            details='Fictional opportunity for the demo; dates and requirements are examples.',
+            title=f'[DEMO] {title}', kind=Kind.OPPORTUNITY,
+            source=Source.TAISP if key == 'berkeley' else Source.NTU,
+            deadline=deadline, details='SHIFTED DEMO DATE. ' + details,
             action_needed=action, org_or_module=organisation,
-            link=f'https://example.com/demo/{key}', cohort_tags=cohorts,
+            cohort_tags=cohorts,
         ), PUBLISHER_ID, stamp)
 
     events = [
-        ('masterclass', 'Y2S1 AI masterclass', [Cohort.Y2], 2, 'Register for the masterclass'),
-        ('aci_trip', 'ACI learning trip', [Cohort.Y2, Cohort.Y3], 14, 'Submit the interest form'),
+        ('masterclass', 'Y2S1 AI masterclass', Source.TAISP, [Cohort.Y2],
+         (today + timedelta(days=2)).replace(hour=18), 'Register for the masterclass',
+         'Fictional cohort example. The demo deadline is for registration.'),
+        ('aci_trip', 'ACI learning trip', Source.TAISP, [Cohort.Y2, Cohort.Y3],
+         (today + timedelta(days=14)).replace(hour=18), 'Submit the interest form',
+         'Fictional cohort example. The demo deadline is for registration.'),
+        ('nhc_workshop', 'NHC PDP Workshop A - Systems Thinking', Source.NHC, [],
+         (next_monday + timedelta(days=1)).replace(hour=18, minute=30),
+         'Attend the workshop; complete the self-assessment beforehand',
+         'NHC Workshop Briefing.png + NHC Workshop Reminder.png describe the same '
+         'Workshop A session on 10 Sep 2026, 18:30-21:30, Career Sandbox Room ABS-04-019. '
+         'Only the date is shifted; the event reminder is not a registration cutoff.'),
+        ('networking', 'NHC PDP Networking Evening', Source.NHC, [],
+         (next_monday + timedelta(days=3)).replace(hour=18, minute=30),
+         'Attend networking; registration opens at 18:00',
+         'Event Time Update.png: time changed from 17:30-19:30 to 18:30-20:30. '
+         'Original subject/body disagree on 8 vs 9 Oct 2026; the demo uses a synthetic date. '
+         'The stored date/time is an event reminder, not an application deadline.'),
+        ('resume_class', 'CCDS Year 1 Resume Fitness Class', Source.NTU, [Cohort.Y1],
+         (today + timedelta(days=5)).replace(hour=15), 'Attend the Zoom resume class',
+         'NTU Opportunity (Career).png: original session 11 Sep 2026, 15:00-16:00, '
+         'for CCDS Year 1 students. No signup cutoff confirmed; demo event date shifted.'),
+        ('career_festival', 'AI Futures Singapore Career and Workforce Festival', Source.NTU, [],
+         (today + timedelta(days=9)).replace(hour=10), 'Review the programme and register',
+         'NTU Opportunity.png: original event 26-27 Sep 2026 at Singapore Science Park. '
+         'Event date and 10:00 reminder time are demo-only; signup cutoff is unconfirmed.'),
+        ('bytedance', 'ByteDance Open House', Source.TAISP, [],
+         (today + timedelta(days=7)).replace(hour=13), 'Check the invitation and register',
+         'TAISP Tiktok Open House Opportunity.png: original event 23 Aug 2026, '
+         '13:00-15:00. Screenshot cuts off later signup instructions; no cutoff inferred. '
+         'The demo date is an event reminder.'),
     ]
-    for key, title, cohorts, days, action in events:
+    for key, title, source, cohorts, deadline, action, details in events:
         item_ids[key] = _add_item(connection, ExtractedItem(
-            title=f'[DEMO] {title}', kind=Kind.EVENT, source=Source.TAISP,
-            deadline=(today + timedelta(days=days)).replace(hour=18),
-            details='Fictional event. The deadline is for registration, not the event itself.',
-            action_needed=action, org_or_module='TAISP',
-            link=f'https://example.com/demo/{key}', cohort_tags=cohorts,
+            title=f'[DEMO] {title}', kind=Kind.EVENT, source=source,
+            deadline=deadline, details='SHIFTED DEMO DATE. ' + details,
+            action_needed=action, org_or_module=source.value, cohort_tags=cohorts,
         ), PUBLISHER_ID, stamp)
+    # The update screenshot supplies both times. Keep one item and one history
+    # entry, rather than inventing a second networking event or altering uploads.
+    networking_time = next(event[4] for event in events if event[0] == 'networking')
+    connection.execute(
+        '''INSERT INTO change_log
+           (item_id, field_name, old_value, new_value, changed_by, changed_at)
+           VALUES (?, ?, ?, ?, ?, ?)''',
+        (item_ids['networking'], 'deadline', networking_time.replace(hour=17).isoformat(),
+         networking_time.isoformat(), PUBLISHER_ID, stamp),
+    )
     return item_ids
 
 
 def _add_private_items(connection: sqlite3.Connection, today: datetime, stamp: str) -> None:
     next_monday = today + timedelta(days=7 - today.weekday())
-    # Three submissions and the saved exchange essay share next week's Monday-Wednesday.
+    # One uploaded assignment plus two fictional tasks and the saved internship
+    # application create a four-deadline crunch week, on every seed weekday.
     coursework = [
-        ('SC1003 lab report', 'SC1003', 0),
-        ('SC1005 problem set', 'SC1005', 1),
-        ('SC2001 project submission', 'SC2001', 2),
+        ('Blog draft and peer review', '', 0,
+         'Personal Assignment Deadline.png: finish a blog draft, obtain peer feedback, '
+         'address it and upload the complete document. This draft is NOT GRADED. '
+         'Original says 4 September Sunday, 23:59; year and module are unconfirmed.'),
+        ('SC1005 practice problem set', 'SC1005', 1, 'Fictional coursework for the crunch-week demo.'),
+        ('SC2001 practice project submission', 'SC2001', 2, 'Fictional coursework for the crunch-week demo.'),
     ]
-    for title, module, days in coursework:
+    for title, module, days, details in coursework:
         _add_item(connection, ExtractedItem(
             title=f'[DEMO] {title}', kind=Kind.ASSIGNMENT, source=Source.PERSONAL,
             deadline=(next_monday + timedelta(days=days)).replace(hour=23, minute=59),
-            details='Fictional private coursework for the demo scholar.',
-            action_needed='Submit on NTULearn', org_or_module=module,
+            details='SHIFTED DEMO DATE. ' + details,
+            action_needed=('Submit on NTULearn' if module
+                           else 'Upload the full draft including peer feedback'), org_or_module=module,
         ), DEMO_USER_ID, stamp, is_public=False)
     _add_item(connection, ExtractedItem(
-        title='[DEMO] SC1003 quiz', kind=Kind.EXAM, source=Source.PERSONAL,
-        deadline=(today + timedelta(days=1)).replace(hour=10),
-        details='Fictional private quiz to demonstrate an upcoming reminder.',
-        action_needed='Revise the lecture notes', org_or_module='SC1003',
+        title='[DEMO] Quiz 3', kind=Kind.EXAM, source=Source.PERSONAL,
+        deadline=(today + timedelta(days=1)).replace(hour=17, minute=30),
+        details='SHIFTED DEMO DATE. Personal Exam Reminder.png says this afternoon, '
+                '17:30-19:20 SGT, lasting 110 minutes. Calendar date and module '
+                'are unconfirmed in the source; only the demo date is assigned.',
+        action_needed='Revise the notes and arrive before 17:30',
     ), DEMO_USER_ID, stamp, is_public=False)
 
 
 def seed() -> None:
-    """Replace DB_PATH's records with fictional demo data, in one transaction."""
+    """Replace DB_PATH with adapted demo examples, in one transaction."""
     now = datetime.now(db.SGT)
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     stamp = now.isoformat()
@@ -161,7 +215,7 @@ def seed() -> None:
         connection.executemany(
             'INSERT INTO cohort_events (item_id, cohort, stage) VALUES (?, ?, ?)',
             [
-                # Audience tags describe who applies; Y2 can prepare for a Y3 exchange.
+                # The one-year-away exchange remains saved, but is outside the digest window.
                 (items['berkeley'], Cohort.Y2.value, 'Start preparing'),
                 (items['berkeley'], Cohort.Y3.value, 'Relevant now'),
                 (items['masterclass'], Cohort.Y2.value, 'Relevant now'),
@@ -179,12 +233,12 @@ def seed() -> None:
         saves = [(user_id, items['berkeley'], stamp)
                  for user_id in (DEMO_USER_ID, *COHORT_PEER_IDS)]
         saves.extend((DEMO_USER_ID, items[key], stamp)
-                     for key in ('masterclass', 'mentorship'))
+                     for key in ('masterclass', 'internship', 'nhc_workshop', 'networking'))
         connection.executemany(
             'INSERT INTO user_items (telegram_id, item_id, saved_at) VALUES (?, ?, ?)', saves,
         )
     print('Demo seed complete: 12 users, 12 public items and 4 private items.')
-    print(f'Demo scholar ID: {DEMO_USER_ID}. All accounts and opportunities are fictional.')
+    print(f'Demo scholar ID: {DEMO_USER_ID}. Accounts are fictional; example dates are demo-only.')
 
 
 if __name__ == "__main__":

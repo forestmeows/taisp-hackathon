@@ -244,7 +244,7 @@ class DatabaseChecks(unittest.TestCase):
                 monday = now.replace(hour=0) + timedelta(days=7 - now.weekday())
                 clustered = [item for item in items if monday <= item.deadline < monday + timedelta(days=7)]
                 self.assertEqual(sum(item.kind == Kind.ASSIGNMENT for item in clustered), 3)
-                self.assertTrue(any('Berkeley' in item.title for item in clustered))
+                self.assertTrue(any('MPA Global Internship Award' in item.title for item in clustered))
                 self.assertTrue(all(item.deadline > now for item in items))
                 self.assertTrue(any(item.kind == Kind.EXAM and item.deadline < now + timedelta(days=3)
                                     for item in items))
@@ -367,7 +367,7 @@ class DatabaseChecks(unittest.TestCase):
         self.assertEqual(digests.daily_digest(42), text)
 
     def test_weekly_cohorts_preparation_privacy_and_clock(self) -> None:
-        """Y2 prepares for Berkeley; warnings use the supplied clock and never leak work."""
+        """Y2's digest excludes next-year Berkeley; warnings and private work use the right clock."""
         secret = db.save_item(ExtractedItem('Other scholar secret', Kind.ASSIGNMENT,
                                            Source.PERSONAL, deadline=FIXED_NOW + timedelta(days=1)),
                               self.peer_id)
@@ -385,9 +385,9 @@ class DatabaseChecks(unittest.TestCase):
         self.assertIn('Y2S1 AI masterclass', relevant)
         self.assertIn(self.private.title, relevant)
         self.assertNotIn('Berkeley', relevant)
-        self.assertIn(self.exchange.title, preparing)
+        self.assertNotIn(self.exchange.title, preparing)
         listings = text.split('Crunch-week warning', maxsplit=1)[0]
-        self.assertEqual(listings.count(self.exchange.title), 1)
+        self.assertEqual(listings.count(self.exchange.title), 0)
         self.assertIn('Crunch-week warning', text)
         self.assertIn('3 submissions', text)
         self.assertNotIn(secret.title, text)
@@ -396,6 +396,42 @@ class DatabaseChecks(unittest.TestCase):
             if not item.is_public:
                 self.assertNotIn(item.title, senior_digest)
         self.assertEqual(digests.weekly_digest(self.user_id, now=FIXED_NOW.replace(tzinfo=None)), text)
+
+    def test_uploaded_examples_keep_provenance_and_time_update(self) -> None:
+        """Adapted examples use future demo dates, preserve uncertainty and share one update history."""
+        public = db.public_items()
+        workshop = next(item for item in public if 'NHC PDP Workshop A' in item.title)
+        self.assertIn('NHC Workshop Briefing.png', workshop.details)
+        self.assertIn('NHC Workshop Reminder.png', workshop.details)
+        self.assertEqual(workshop.kind, Kind.EVENT)
+        self.assertEqual(workshop.source, Source.NHC)
+        self.assertEqual(sum('NHC PDP Workshop A' in item.title for item in public), 1)
+        internship = next(item for item in public if 'MPA Global Internship Award' in item.title)
+        self.assertIn('bonded scholarship holders are not eligible', internship.details)
+        self.assertIn('Check eligibility', internship.action_needed)
+        networking = next(item for item in public if 'Networking Evening' in item.title)
+        self.assertIn('8 vs 9 Oct', networking.details)
+        history = db.change_log_for(networking.id)
+        self.assertEqual(len(history), 1)
+        old_time = datetime.fromisoformat(history[0].old_value)
+        new_time = datetime.fromisoformat(history[0].new_value)
+        self.assertEqual((old_time.hour, old_time.minute), (17, 30))
+        self.assertEqual((new_time.hour, new_time.minute), (18, 30))
+        self.assertEqual(old_time.date(), new_time.date())
+        self.assertEqual(new_time, networking.deadline)
+        personal = db.items_for_user(self.user_id)
+        blog = next(item for item in personal if 'Blog draft' in item.title)
+        quiz = next(item for item in personal if 'Quiz 3' in item.title)
+        for item in (blog, quiz):
+            self.assertFalse(item.is_public)
+            self.assertEqual(item.source, Source.PERSONAL)
+            self.assertEqual(item.org_or_module, '')  # Original module is unknown.
+            self.assertIn('unconfirmed', item.details)
+        self.assertIn('NOT GRADED', blog.details)
+        self.assertEqual((quiz.deadline.hour, quiz.deadline.minute), (17, 30))
+        self.assertTrue(all(item.deadline > FIXED_NOW for item in public + personal))
+        self.assertTrue(all(item.title.startswith('[DEMO]') for item in public + personal))
+        self.assertGreater(self.exchange.deadline, FIXED_NOW + timedelta(days=300))
 
     def test_weekly_filters_dates_and_saved_cross_cohort_items(self) -> None:
         """Weekly listings omit distant/undated items and require explicit preparation."""
@@ -485,9 +521,9 @@ def _show_previews() -> None:
     """Print readable examples using the current SGT date, without sending messages."""
     _seed_quietly()
     user_id = seed_module.DEMO_USER_ID
-    exchange = next(item for item in db.public_items() if 'Berkeley' in item.title)
+    opportunity = next(item for item in db.public_items() if 'MPA Global Internship Award' in item.title)
     print('\nPlanner and digest previews:')
-    clashes = planner.check_clash(user_id, exchange)
+    clashes = planner.check_clash(user_id, opportunity)
     print('\nClash check:')
     for item in clashes:
         print(f'- {item.title}: {item.deadline:%d %b %Y, %H:%M} SGT')
