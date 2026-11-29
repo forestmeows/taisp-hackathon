@@ -1,12 +1,13 @@
 """ai/match.py — "same item?" judgment + field diff. Owner: Dev 1."""
 
 from difflib import SequenceMatcher
+from datetime import datetime
 import json
 import re
 
 from ai.gemini import GeminiError, generate_json
 from ai.prompts import MATCH_PROMPT
-from shared.contract import ExtractedItem, Item, MatchResult
+from shared.contract import ExtractedItem, Item, Kind, MatchResult
 
 
 MATCH_FIELDS = ("title", "kind", "source", "org_or_module", "deadline", "details",
@@ -16,6 +17,8 @@ GENERIC_WORDS = {"the", "for", "and", "of", "to", "a", "an", "by", "deadline",
 TERM_ALIASES = {"nominations": "nomination", "elections": "election", "applications": "application"}
 SHORTLIST_LIMIT = 8
 SMALL_SOURCE_POOL = 3
+CROSS_KIND_LABELS = {"event", "opportunity", "workshop", "session", "talk", "year",
+                     "registration", "register", "application", "apply", "update"}
 
 
 def _normalise(text: str) -> str:
@@ -50,16 +53,36 @@ def find_match(new: ExtractedItem, candidates: list[Item]) -> MatchResult:
 
 
 def _shortlist(new: ExtractedItem, candidates: list[Item]) -> list[Item]:
-    pool = {item.id: item for item in candidates if item.kind == new.kind}
-    same_source_count = sum(item.source == new.source for item in pool.values())
+    pool = {item.id: item for item in candidates}
+    same_source_count = sum(item.kind == new.kind and item.source == new.source for item in pool.values())
     ranked = []
     for item in pool.values():
+        same_kind = item.kind == new.kind
+        if not same_kind and not _related_event_or_opportunity(new, item):
+            continue
         similarity = _similarity(new, item)
         same_source = item.source == new.source
-        if similarity >= 2 or (same_source and same_source_count <= SMALL_SOURCE_POOL):
+        if not same_kind or similarity >= 2 or (same_source and same_source_count <= SMALL_SOURCE_POOL):
             ranked.append((similarity + same_source, item))
     ranked.sort(key=lambda entry: (-entry[0], entry[1].id))
     return [item for _, item in ranked[:SHORTLIST_LIMIT]]
+
+
+def _related_event_or_opportunity(new: ExtractedItem, candidate: Item) -> bool:
+    if {new.kind, candidate.kind} != {Kind.EVENT, Kind.OPPORTUNITY} or new.source != candidate.source:
+        return False
+    if new.cohort_tags and candidate.cohort_tags and set(new.cohort_tags).isdisjoint(candidate.cohort_tags):
+        return False
+    shared_terms = _title_terms(new.title) & _title_terms(candidate.title)
+    shared_terms -= CROSS_KIND_LABELS | {"y1", "y2", "y3", "y4"}
+    shared_terms = {term for term in shared_terms if not term.isdecimal()}
+    shared_link = bool(new.link and new.link == candidate.link)
+    # These signals admit a candidate to Gemini. They do not establish identity.
+    return len(shared_terms) >= 2 or (bool(shared_terms) and shared_link)
+
+
+def _title_terms(title: str) -> set[str]:
+    return {TERM_ALIASES.get(word, word) for word in re.findall(r"\w+", _normalise(title))} - GENERIC_WORDS
 
 
 def _similarity(new: ExtractedItem, candidate: Item) -> float:
@@ -76,8 +99,8 @@ def _similarity(new: ExtractedItem, candidate: Item) -> float:
     same_org |= _mentions_organisation(candidate.details, organisation) or _mentions_organisation(
         new.details, other_org,
     )
-    words = {TERM_ALIASES.get(word, word) for word in re.findall(r"\w+", title)} - GENERIC_WORDS
-    other_words = {TERM_ALIASES.get(word, word) for word in re.findall(r"\w+", other)} - GENERIC_WORDS
+    words = _title_terms(title)
+    other_words = _title_terms(other)
     title_similarity = SequenceMatcher(None, title, other).ratio() if title and other else 0
     org_similarity = SequenceMatcher(None, left_org, right_org).ratio() if left_org and right_org else 0
     return (
@@ -163,12 +186,16 @@ def _changes(new: ExtractedItem, candidate: Item) -> dict[str, tuple[object, obj
     if candidate.link and new.link and candidate.link != new.link:
         details = _append_update(details, new.link, "Additional link")
 
+    action = candidate.action_needed
+    if candidate.deadline and deadline and deadline != candidate.deadline:
+        action = _reconcile_action_cutoff(action, candidate.deadline, deadline)
+
     updated = {
         "title": candidate.title or new.title,
         "org_or_module": candidate.org_or_module or new.org_or_module,
         "deadline": deadline,
         "details": details,
-        "action_needed": _append_update(candidate.action_needed, new.action_needed, "Follow-up instructions"),
+        "action_needed": _append_update(action, new.action_needed, "Follow-up instructions"),
         "link": candidate.link or new.link,
         "cohort_tags": candidate.cohort_tags or new.cohort_tags,
     }
@@ -177,6 +204,33 @@ def _changes(new: ExtractedItem, candidate: Item) -> dict[str, tuple[object, obj
         for field, value in updated.items()
         if getattr(candidate, field) != value
     }
+
+
+def _reconcile_action_cutoff(action: str, previous: datetime, current: datetime) -> str:
+    """Replace a single explicit reference to the old cutoff, retaining the rest."""
+    date = rf"0?{previous.day}\s+(?:{previous:%B}|{previous:%b})\.?\s+{previous.year}"
+    period = "am" if previous.hour < 12 else "pm"
+    minutes = f":{previous.minute:02d}"
+    if previous.minute == 0:
+        minutes = rf"(?:{minutes})?"
+    twelve_hour = rf"{previous.hour % 12 or 12}{minutes}\s*{period}"
+    clock = rf"(?:{previous:%H:%M}|{previous:%H%M}\s*h|{twelve_hour})"
+    reference = re.compile(
+        rf"(?P<label>\b(?:by|before|until|deadline\s*(?:is|:))\s*)"
+        rf"{date}(?:\s+at|,)\s*{clock}(?:\s+SGT)?"
+        r"(?=\s*(?:[.,;!?)]|$|\b(?:and|to|via|on|through|for)\b))", re.IGNORECASE,
+    )
+    matches = list(reference.finditer(action))
+    formatted = f"{current.day} {current:%B %Y at %H:%M} SGT"
+    if len(matches) == 1 and previous.second == 0 and current.second == 0:
+        return reference.sub(lambda match: match["label"] + formatted, action)
+    if action.strip() and re.search(r"\b(?:by|before|until|deadline|cutoff)\b", action, re.IGNORECASE):
+        old_label = f"{previous.day} {previous:%B %Y at %H:%M} SGT"
+        return (
+            f"Current cutoff: {formatted}. The former general cutoff ({old_label}) is superseded. "
+            f"Original instructions (other requirements still apply): {action}"
+        )
+    return action
 
 
 def _append_update(original: str, addition: str, label: str) -> str:
