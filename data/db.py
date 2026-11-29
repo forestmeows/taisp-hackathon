@@ -201,6 +201,22 @@ def public_items(cohort: Cohort | None = None) -> list[Item]:
     return items
 
 
+def cohort_stages(cohort: Cohort) -> dict[int, str]:
+    """Internal planning metadata for public items, keyed by item ID.
+
+    This helper supplements the contract without changing its promised APIs.
+    Private items are excluded even if an incorrect cohort link was inserted.
+    """
+    with _connect() as connection:
+        rows = connection.execute(
+            '''SELECT c.item_id, c.stage FROM cohort_events AS c
+               JOIN items AS i ON i.id = c.item_id
+               WHERE c.cohort = ? AND i.is_public = 1''',
+            (Cohort(cohort).value,),
+        )
+        return {row['item_id']: row['stage'] for row in rows}
+
+
 def update_item(item_id: int, changes: dict[str, tuple[object, object]], changed_by: int) -> Item:
     """Apply changes from a MatchResult, write one ChangeLogEntry per field,
     and return the updated item."""

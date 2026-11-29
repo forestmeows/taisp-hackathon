@@ -2,8 +2,8 @@
 
 Run from the repo root: python -m scripts.try_data
 Uses a disposable database, regardless of DB_PATH in the shell or .env.
-Database failures exit with a nonzero status. Unfinished planner/digest previews
-are explicitly reported as SKIP, so a database pass is not an end-to-end pass.
+Storage, planner and digest failures exit with a nonzero status. No messages
+are sent: the final previews are plain text printed to your terminal.
 """
 
 import inspect
@@ -263,30 +263,244 @@ class DatabaseChecks(unittest.TestCase):
         with db._connect() as connection:
             self.assertEqual(connection.execute('PRAGMA foreign_key_check').fetchall(), [])
 
+    def test_planner_and_digest_contracts(self) -> None:
+        """Planning and digest signatures match the shared contract too."""
+        for function in (planner.check_clash, planner.crunch_weeks,
+                         digests.daily_digest, digests.weekly_digest):
+            self.assertEqual(inspect.signature(function, eval_str=True),
+                             inspect.signature(getattr(contract, function.__name__), eval_str=True))
+
+    def test_clashes_use_sgt_calendar_days_and_exclude_self(self) -> None:
+        """Yesterday/tomorrow count even beyond 24 hours; private lists stay isolated."""
+        db.save_user(User(42, 'Clash tester', Cohort.Y2))
+        target_date = datetime(2026, 12, 1, 0, 15, tzinfo=db.SGT)
+        def save(title, deadline, owner=42):
+            return db.save_item(ExtractedItem(title, Kind.ASSIGNMENT, Source.PERSONAL,
+                                             deadline=deadline), owner)
+        target = save('Target', target_date)
+        previous = save('Previous day', datetime(2026, 11, 30, 0, 1))
+        same = save('Same day', datetime(2026, 12, 1, 20))
+        following = save('Following day', datetime(2026, 12, 2, 23, 59))
+        save('Two days away', datetime(2026, 12, 3))
+        save('Unknown deadline', None)
+        save('Someone else private', target_date, self.peer_id)
+        # Expressing the target in UTC must not change its Singapore clash date.
+        target = replace(target, deadline=target_date.astimezone(timezone.utc))
+        self.assertEqual([item.id for item in planner.check_clash(42, target)],
+                         [previous.id, same.id, following.id])
+        self.assertEqual(planner.check_clash(42, replace(target, deadline=None)), [])
+        self.assertEqual(planner.check_clash(-1, target), [])
+
+    def test_crunch_threshold_horizon_and_accepted_items(self) -> None:
+        """Three deadlines are not crunch; accepting a fourth triggers the warning."""
+        db.save_user(User(42, 'Planner tester', Cohort.Y2))
+        clock = self.enterContext(patch.object(planner, 'datetime'))
+        clock.now.return_value = FIXED_NOW
+        monday = datetime(2026, 11, 30, tzinfo=db.SGT)
+        saved = []
+        for day in (0, 1, 2):
+            saved.append(db.save_item(ExtractedItem(
+                f'Work {day}', Kind.ASSIGNMENT, Source.PERSONAL,
+                deadline=monday + timedelta(days=day, hours=18),
+            ), 42))
+        self.assertEqual(planner.crunch_weeks(42), [])
+        extra = db.save_item(ExtractedItem(
+            'Accepted application', Kind.OPPORTUNITY, Source.NTU,
+            deadline=monday + timedelta(days=3, hours=18),
+        ), self.user_id, True)
+        self.assertEqual(planner.crunch_weeks(42), [])  # Not accepted yet.
+        db.accept_public_item(42, extra.id)
+        # Neither overdue, undated nor far-future entries may add to the count.
+        for title, deadline in (('Overdue', FIXED_NOW - timedelta(seconds=1)),
+                                ('Undated', None), ('Outside horizon', datetime(2027, 1, 4))):
+            db.save_item(ExtractedItem(title, Kind.ASSIGNMENT, Source.PERSONAL,
+                                      deadline=deadline), 42)
+        weeks = planner.crunch_weeks(42)
+        self.assertEqual(len(weeks), 1)
+        self.assertEqual(weeks[0].week_start, monday)
+        self.assertEqual([item.id for item in weeks[0].items], [item.id for item in saved] + [extra.id])
+        self.assertIn('3 submissions', weeks[0].advice)
+        self.assertIn('1 opportunity deadline', weeks[0].advice)
+        self.assertEqual(planner.crunch_weeks(42, weeks_ahead=1), [])
+        self.assertEqual(planner.crunch_weeks(42, weeks_ahead=0), [])
+        self.assertEqual(planner.crunch_weeks(-1), [])
+        with self.assertRaises(ValueError):
+            planner.crunch_weeks(42, weeks_ahead=-1)
+
+    def test_crunch_week_crosses_year_boundary(self) -> None:
+        """Monday-Sunday grouping works across December and January."""
+        db.save_user(User(42, 'Year-end tester', Cohort.Y2))
+        clock = self.enterContext(patch.object(planner, 'datetime'))
+        clock.now.return_value = datetime(2026, 12, 27, 12, tzinfo=db.SGT)
+        for day in (datetime(2026, 12, 28), datetime(2026, 12, 30),
+                    datetime(2026, 12, 31), datetime(2027, 1, 3)):
+            db.save_item(ExtractedItem('Year-end work', Kind.EXAM, Source.PERSONAL,
+                                      deadline=day), 42)
+        weeks = planner.crunch_weeks(42)
+        self.assertEqual(len(weeks), 1)
+        self.assertEqual(weeks[0].week_start, datetime(2026, 12, 28, tzinfo=db.SGT))
+        self.assertIn('03 Jan 2027', weeks[0].week_label)
+
+    def test_daily_window_boundaries_and_privacy(self) -> None:
+        """The exact 72-hour window is inclusive, sorted and private."""
+        db.save_user(User(42, 'Reminder tester', Cohort.Y2))
+        end = FIXED_NOW + timedelta(days=contract.DAILY_WINDOW_DAYS)
+        for title, deadline in (
+            ('Window start', FIXED_NOW), ('Window end', end.astimezone(timezone.utc)),
+            ('Already overdue', FIXED_NOW - timedelta(microseconds=1)),
+            ('Outside reminder window', end + timedelta(microseconds=1)),
+            ('Unconfirmed date', None),
+        ):
+            db.save_item(ExtractedItem(title, Kind.ASSIGNMENT, Source.PERSONAL,
+                                      deadline=deadline, action_needed='Submit the work'), 42)
+        secret = db.save_item(ExtractedItem('Other scholar secret', Kind.ASSIGNMENT,
+                                           Source.PERSONAL, deadline=FIXED_NOW), self.peer_id)
+        text = digests.daily_digest(42, now=FIXED_NOW)
+        self.assertLess(text.index('Window start'), text.index('Window end'))
+        self.assertIn('SGT', text)
+        self.assertIn('Submit the work', text)
+        for title in ('Already overdue', 'Outside reminder window', 'Unconfirmed date', secret.title):
+            self.assertNotIn(title, text)
+        self.assertEqual(digests.daily_digest(42, now=FIXED_NOW.replace(tzinfo=None)), text)
+        clock = self.enterContext(patch.object(digests, 'datetime'))
+        clock.now.return_value = FIXED_NOW
+        self.assertEqual(digests.daily_digest(42), text)
+
+    def test_weekly_cohorts_preparation_privacy_and_clock(self) -> None:
+        """Y2 prepares for Berkeley; warnings use the supplied clock and never leak work."""
+        secret = db.save_item(ExtractedItem('Other scholar secret', Kind.ASSIGNMENT,
+                                           Source.PERSONAL, deadline=FIXED_NOW + timedelta(days=1)),
+                              self.peer_id)
+        # Even an incorrect cohort metadata link cannot publish a private item.
+        with db._connect() as connection:
+            connection.execute('INSERT INTO cohort_events VALUES (?, ?, ?)',
+                               (secret.id, 'Y2', 'Relevant now'))
+        self.assertNotIn(secret.id, db.cohort_stages(Cohort.Y2))
+        clock = self.enterContext(patch.object(planner, 'datetime'))
+        clock.now.return_value = FIXED_NOW + timedelta(days=365)
+        before = _snapshot()
+        text = digests.weekly_digest(self.user_id, now=FIXED_NOW)
+        self.assertEqual(_snapshot(), before)  # Generating a digest only reads records.
+        relevant, preparing = text.split('Start preparing', maxsplit=1)
+        self.assertIn('Y2S1 AI masterclass', relevant)
+        self.assertIn(self.private.title, relevant)
+        self.assertNotIn('Berkeley', relevant)
+        self.assertIn(self.exchange.title, preparing)
+        listings = text.split('Crunch-week warning', maxsplit=1)[0]
+        self.assertEqual(listings.count(self.exchange.title), 1)
+        self.assertIn('Crunch-week warning', text)
+        self.assertIn('3 submissions', text)
+        self.assertNotIn(secret.title, text)
+        senior_digest = digests.weekly_digest(seed_module.EXCHANGE_SENIOR_ID, now=FIXED_NOW)
+        for item in db.items_for_user(self.user_id):
+            if not item.is_public:
+                self.assertNotIn(item.title, senior_digest)
+        self.assertEqual(digests.weekly_digest(self.user_id, now=FIXED_NOW.replace(tzinfo=None)), text)
+
+    def test_weekly_filters_dates_and_saved_cross_cohort_items(self) -> None:
+        """Weekly listings omit distant/undated items and require explicit preparation."""
+        for title, deadline, cohorts in (
+            ('Expired announcement', FIXED_NOW - timedelta(seconds=1), []),
+            ('Distant announcement', datetime(2027, 1, 4, tzinfo=db.SGT), []),
+            ('Undated opportunity', None, []),
+            ('Y4 tag alone', FIXED_NOW + timedelta(days=7), [Cohort.Y4]),
+            ('Lower cohort item', FIXED_NOW + timedelta(days=7), [Cohort.Y1]),
+        ):
+            db.save_item(ExtractedItem(title, Kind.OPPORTUNITY, Source.NTU,
+                                      deadline=deadline, cohort_tags=cohorts), seed_module.PUBLISHER_ID, True)
+        text = digests.weekly_digest(self.user_id, now=FIXED_NOW)
+        for title in ('Expired announcement', 'Distant announcement', 'Lower cohort item',
+                      'Undated opportunity', 'Y4 tag alone'):
+            self.assertNotIn(title, text)
+        self.assertNotIn('Deadline not confirmed', text)
+        lower = next(item for item in db.public_items() if item.title == 'Lower cohort item')
+        db.accept_public_item(self.user_id, lower.id)
+        text = digests.weekly_digest(self.user_id, now=FIXED_NOW)
+        self.assertIn(lower.title, text.split('Start preparing', maxsplit=1)[0])
+
+    def test_weekly_month_boundary_and_far_future_preparation(self) -> None:
+        """The one-month limit handles short/leap months and excludes a next-year exchange."""
+        cases = (
+            (datetime(2027, 1, 31, 12, tzinfo=db.SGT), datetime(2027, 2, 28, 12, tzinfo=db.SGT)),
+            (datetime(2028, 1, 31, 12, tzinfo=db.SGT), datetime(2028, 2, 29, 12, tzinfo=db.SGT)),
+            (datetime(2026, 12, 31, 12, tzinfo=db.SGT), datetime(2027, 1, 31, 12, tzinfo=db.SGT)),
+        )
+        for user_id, (now, end) in enumerate(cases, start=42):
+            with self.subTest(now=now):
+                db.save_user(User(user_id, 'Month-boundary tester', Cohort.Y2))
+                for title, deadline in (
+                    ('Exact month cutoff', end),
+                    ('Outside month cutoff', end + timedelta(microseconds=1)),
+                    ('Next-year exchange', now.replace(year=now.year + 1)),
+                    ('Unconfirmed preparation', None),
+                ):
+                    item = db.save_item(ExtractedItem(
+                        f'{title} {user_id}', Kind.OPPORTUNITY, Source.TAISP,
+                        deadline=deadline, cohort_tags=[Cohort.Y3],
+                    ), seed_module.PUBLISHER_ID, True)
+                    # Both an explicit prep stage and saving the item must still
+                    # respect the month cutoff; neither can bypass it.
+                    db.accept_public_item(user_id, item.id)
+                    with db._connect() as connection:
+                        connection.execute('INSERT INTO cohort_events VALUES (?, ?, ?)',
+                                           (item.id, 'Y2', 'Start preparing'))
+                text = digests.weekly_digest(user_id, now=now)
+                self.assertIn('one month ahead', text)
+                preparing = text.split('Start preparing', maxsplit=1)[1]
+                self.assertIn(f'Exact month cutoff {user_id}', preparing)
+                for title in ('Outside month cutoff', 'Next-year exchange', 'Unconfirmed preparation'):
+                    self.assertNotIn(f'{title} {user_id}', text)
+
+    def test_weekly_crunch_counts_only_deadlines_inside_month(self) -> None:
+        """A fourth deadline outside the month cannot create a digest crunch warning."""
+        db.save_user(User(42, 'Partial-week tester', Cohort.Y2))
+        deadlines = (datetime(2026, 12, 28, 12), datetime(2026, 12, 28, 18),
+                     datetime(2026, 12, 29, 10), datetime(2026, 12, 29, 13))
+        for index, deadline in enumerate(deadlines):
+            db.save_item(ExtractedItem(f'Boundary work {index}', Kind.ASSIGNMENT,
+                                      Source.PERSONAL, deadline=deadline), 42)
+        text = digests.weekly_digest(42, now=FIXED_NOW)  # Ends 29 Dec at 12:00 SGT.
+        self.assertNotIn('Boundary work 3', text)
+        self.assertNotIn('Crunch-week warning', text)
+        db.save_item(ExtractedItem('Fourth deadline inside month', Kind.ASSIGNMENT,
+                                  Source.PERSONAL, deadline=datetime(2026, 12, 29, 12)), 42)
+        text = digests.weekly_digest(42, now=FIXED_NOW)
+        self.assertIn('Crunch-week warning', text)
+        self.assertIn('4 submissions', text)
+
+    def test_empty_and_unsubscribed_digests(self) -> None:
+        """Empty users get readable output, and unknown users are invited to subscribe."""
+        db.save_user(User(42, 'New subscriber', Cohort.Y1))
+        self.assertIn('No deadlines', digests.daily_digest(42, now=FIXED_NOW))
+        self.assertIn('/start', digests.daily_digest(-1, now=FIXED_NOW))
+        self.assertIn('/start', digests.weekly_digest(-1, now=FIXED_NOW))
+        # Far beyond every seeded deadline, both weekly sections are empty.
+        text = digests.weekly_digest(42, now=datetime(2028, 1, 1, tzinfo=db.SGT))
+        self.assertIn('Relevant now', text)
+        self.assertIn('Start preparing', text)
+        self.assertEqual(text.count('Nothing to flag here.'), 2)
+
 
 def _show_previews() -> None:
-    """Exercise real planner/digest functions when available; never invent output."""
+    """Print readable examples using the current SGT date, without sending messages."""
     _seed_quietly()
     user_id = seed_module.DEMO_USER_ID
     exchange = next(item for item in db.public_items() if 'Berkeley' in item.title)
-    previews = [
-        ('Clash check', lambda: planner.check_clash(user_id, exchange)),
-        ('Crunch weeks', lambda: planner.crunch_weeks(user_id)),
-        ('Daily digest', lambda: digests.daily_digest(user_id)),
-        ('Weekly digest', lambda: digests.weekly_digest(user_id)),
-    ]
-    skipped = 0
     print('\nPlanner and digest previews:')
-    for label, call in previews:
-        try:
-            output = call()
-        except NotImplementedError:
-            print(f'SKIP: {label} is not implemented yet.')
-            skipped += 1
-        else:
-            print(f'\n{label}:\n{output}')
-    if skipped:
-        print(f'Partial data coverage: {skipped} planner/digest previews skipped.')
+    clashes = planner.check_clash(user_id, exchange)
+    print('\nClash check:')
+    for item in clashes:
+        print(f'- {item.title}: {item.deadline:%d %b %Y, %H:%M} SGT')
+    if not clashes:
+        print('No nearby deadlines.')
+    print('\nCrunch weeks:')
+    weeks = planner.crunch_weeks(user_id)
+    for week in weeks:
+        print(f'- {week.week_label}: {week.advice}')
+    if not weeks:
+        print('No crunch weeks.')
+    print('\n' + digests.daily_digest(user_id))
+    print('\n' + digests.weekly_digest(user_id))
 
 
 def main() -> None:
@@ -301,7 +515,7 @@ def main() -> None:
             if not result.wasSuccessful():
                 raise SystemExit(1)
             _show_previews()
-    print('\nDatabase checks passed; temporary test database removed.')
+    print('\nStorage, planner and digest checks passed; temporary test database removed.')
 
 
 if __name__ == "__main__":
