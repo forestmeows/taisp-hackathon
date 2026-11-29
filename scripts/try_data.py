@@ -381,10 +381,13 @@ class DatabaseChecks(unittest.TestCase):
         before = _snapshot()
         text = digests.weekly_digest(self.user_id, now=FIXED_NOW)
         self.assertEqual(_snapshot(), before)  # Generating a digest only reads records.
-        relevant, preparing = text.split('Start preparing', maxsplit=1)
-        self.assertIn('Y2S1 AI masterclass', relevant)
-        self.assertIn(self.private.title, relevant)
-        self.assertNotIn('Berkeley', relevant)
+        upcoming, rest = text.split('Your upcoming deadlines\n', maxsplit=1)[1].split(
+            '\n\nOpportunities for you\n', maxsplit=1)
+        opportunities, preparing = rest.split('\n\nStart preparing\n', maxsplit=1)
+        self.assertIn('Y2S1 AI masterclass', upcoming)
+        self.assertIn(self.private.title, upcoming)
+        self.assertNotIn(self.private.title, opportunities)
+        self.assertNotIn('Berkeley', upcoming + opportunities)
         self.assertNotIn(self.exchange.title, preparing)
         listings = text.split('Crunch-week warning', maxsplit=1)[0]
         self.assertEqual(listings.count(self.exchange.title), 0)
@@ -452,7 +455,52 @@ class DatabaseChecks(unittest.TestCase):
         lower = next(item for item in db.public_items() if item.title == 'Lower cohort item')
         db.accept_public_item(self.user_id, lower.id)
         text = digests.weekly_digest(self.user_id, now=FIXED_NOW)
-        self.assertIn(lower.title, text.split('Start preparing', maxsplit=1)[0])
+        self.assertIn(lower.title, text.split('Opportunities for you', maxsplit=1)[0])
+
+    def test_weekly_separates_saved_items_from_public_discovery(self) -> None:
+        """Accepting public items moves them into saved deadlines without duplicate listings."""
+        db.save_user(User(42, 'Digest grouping tester', Cohort.Y2))
+        deadline = FIXED_NOW + timedelta(days=2)
+        personal = db.save_item(ExtractedItem('My private assignment', Kind.ASSIGNMENT,
+                                             Source.PERSONAL, deadline=deadline), 42)
+        discovered = db.save_item(ExtractedItem('New public opportunity', Kind.OPPORTUNITY,
+                                               Source.TAISP, deadline=deadline,
+                                               cohort_tags=[Cohort.Y2]), seed_module.PUBLISHER_ID, True)
+        preparation = db.save_item(ExtractedItem('Near-term cohort preparation', Kind.OPPORTUNITY,
+                                                Source.NTU, deadline=deadline,
+                                                cohort_tags=[Cohort.Y3]), seed_module.PUBLISHER_ID, True)
+        with db._connect() as connection:
+            connection.execute('INSERT INTO cohort_events VALUES (?, ?, ?)',
+                               (preparation.id, 'Y2', 'Start preparing'))
+
+        def sections():
+            text = digests.weekly_digest(42, now=FIXED_NOW)
+            listings = text.split('\n\nCrunch-week warning', maxsplit=1)[0]
+            upcoming, rest = listings.split('Your upcoming deadlines\n', maxsplit=1)[1].split(
+                '\n\nOpportunities for you\n', maxsplit=1)
+            opportunities, preparing = rest.split('\n\nStart preparing\n', maxsplit=1)
+            for item in (personal, discovered, preparation):
+                self.assertEqual(listings.count(item.title), 1)
+            return upcoming, opportunities, preparing
+
+        upcoming, opportunities, preparing = sections()
+        self.assertIn(personal.title, upcoming)
+        self.assertNotIn(personal.title, opportunities + preparing)
+        self.assertIn(discovered.title, opportunities)
+        self.assertNotIn(discovered.title, upcoming + preparing)
+        self.assertIn(preparation.title, preparing)
+        self.assertNotIn(preparation.title, upcoming + opportunities)
+
+        db.accept_public_item(42, discovered.id)
+        upcoming, opportunities, preparing = sections()
+        self.assertIn(discovered.title, upcoming)
+        self.assertNotIn(discovered.title, opportunities + preparing)
+
+        # Accepted preparation is now tracked, even for a different target cohort.
+        db.accept_public_item(42, preparation.id)
+        upcoming, opportunities, preparing = sections()
+        self.assertIn(preparation.title, upcoming)
+        self.assertNotIn(preparation.title, opportunities + preparing)
 
     def test_weekly_month_boundary_and_far_future_preparation(self) -> None:
         """The one-month limit handles short/leap months and excludes a next-year exchange."""
@@ -482,8 +530,9 @@ class DatabaseChecks(unittest.TestCase):
                                            (item.id, 'Y2', 'Start preparing'))
                 text = digests.weekly_digest(user_id, now=now)
                 self.assertIn('one month ahead', text)
-                preparing = text.split('Start preparing', maxsplit=1)[1]
-                self.assertIn(f'Exact month cutoff {user_id}', preparing)
+                upcoming = text.split('Opportunities for you', maxsplit=1)[0]
+                self.assertIn(f'Exact month cutoff {user_id}', upcoming)
+                self.assertNotIn(f'Exact month cutoff {user_id}', text.split('Start preparing', maxsplit=1)[1])
                 for title in ('Outside month cutoff', 'Next-year exchange', 'Unconfirmed preparation'):
                     self.assertNotIn(f'{title} {user_id}', text)
 
@@ -512,9 +561,10 @@ class DatabaseChecks(unittest.TestCase):
         self.assertIn('/start', digests.weekly_digest(-1, now=FIXED_NOW))
         # Far beyond every seeded deadline, both weekly sections are empty.
         text = digests.weekly_digest(42, now=datetime(2028, 1, 1, tzinfo=db.SGT))
-        self.assertIn('Relevant now', text)
+        self.assertIn('Your upcoming deadlines', text)
+        self.assertIn('Opportunities for you', text)
         self.assertIn('Start preparing', text)
-        self.assertEqual(text.count('Nothing to flag here.'), 2)
+        self.assertEqual(text.count('Nothing to flag here.'), 3)
 
 
 def _show_previews() -> None:
