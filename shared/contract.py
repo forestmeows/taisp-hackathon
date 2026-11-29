@@ -254,6 +254,12 @@ def set_quota(item_id: int, telegram_id: int, quota: int | None) -> Item:
     ...
 
 
+def promote_cohorts(telegram_ids: list[int] | None = None) -> list[tuple[User, Cohort]]:
+    """[data/db.py] New academic year: Y1→Y2→Y3→Y4 (Y4 stays). None = everyone.
+    Returns [(updated_user, old_cohort)] for those promoted."""
+    ...
+
+
 def savers_of(item_id: int) -> list[int]:
     """[data/db.py] telegram_ids of everyone who saved/accepted this item (for update notifications)."""
     ...

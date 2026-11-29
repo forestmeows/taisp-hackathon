@@ -11,7 +11,7 @@ from html import escape
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from bot.priority import BADGE
-from shared.contract import ChangeLogEntry, Cohort, CrunchWeek, ExtractedItem, Item, MatchResult, Source
+from shared.contract import ChangeLogEntry, Cohort, CrunchWeek, ExtractedItem, Item, MatchResult, Source, User
 
 # ---------------------------------------------------------------------------
 # Small helpers
@@ -397,6 +397,23 @@ HELP = (
 # callback_data must be under 64 bytes, so we use short codes like "acc:12".
 # handlers.on_button() reads these codes.
 # ---------------------------------------------------------------------------
+def mentor_buttons() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("🙋 Yes, I'll mentor", callback_data="mentor:yes"),
+        InlineKeyboardButton("Not now", callback_data="mentor:no"),
+    ]])
+
+
+def format_new_year(user: User, old: Cohort) -> str:
+    text = (f"🎓 <b>Happy new academic year, {esc(user.name)}!</b>\n"
+            f"You've moved up from {old.value} to <b>{user.cohort.value}</b>, so /browse, the digests and "
+            f"\"Start preparing\" now follow your new year.")
+    if user.is_senior:
+        return text + "\n\n🙋 You're still a senior mentor — thank you!"
+    return (text + "\n\nNow that you've got a year of TAISP behind you, want to be a <b>senior mentor</b>? "
+            "Juniors can ping you about exchanges, internships and masterclasses you've done.")
+
+
 def cohort_buttons() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[InlineKeyboardButton(c.value, callback_data=f"cohort:{c.value}") for c in Cohort]])
 

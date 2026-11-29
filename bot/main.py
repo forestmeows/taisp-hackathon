@@ -71,6 +71,8 @@ def main() -> None:
     app.add_handler(CommandHandler("help", handlers.help_command))
     app.add_handler(CommandHandler("cancel", handlers.cancel))
     app.add_handler(CommandHandler("demo_setup", handlers.demo_setup))   # demo only, not in the menu
+    app.add_handler(CommandHandler("demo_new_year", handlers.demo_new_year))  # demo only, not in the menu
+    app.add_handler(CommandHandler("demo_push", handlers.demo_push))          # demo only, not in the menu
     # Button taps
     app.add_handler(CallbackQueryHandler(handlers.on_button))
     # Everything else: text (not commands), photos, and images sent as files — forwarded or not
@@ -86,6 +88,8 @@ def main() -> None:
         app.job_queue.run_daily(handlers.send_daily_digests, time=time(8, 0, tzinfo=SGT), name="daily")
         # PTB numbers days 0 = Sunday ... 6 = Saturday
         app.job_queue.run_daily(handlers.send_weekly_digests, time=time(18, 0, tzinfo=SGT), days=(0,), name="weekly")
+        # Checked daily; promotes everyone only once per academic year (1 August).
+        app.job_queue.run_daily(handlers.check_new_academic_year, time=time(9, 0, tzinfo=SGT), name="new_year")
 
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 

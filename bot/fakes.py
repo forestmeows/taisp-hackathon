@@ -51,6 +51,11 @@ _pings: list[dict] = []
 _next_id = {"item": 1, "log": 1}
 
 FAKE_ID_START = 900_000_001  # seeded fake people start here
+FAKE_ID_END = 900_001_000    # ...and stay below here. Real Telegram ids (often 10 digits) are outside it.
+
+
+def _is_fake(telegram_id: int) -> bool:
+    return FAKE_ID_START <= telegram_id < FAKE_ID_END
 
 
 def sgt_now() -> datetime:
@@ -206,7 +211,7 @@ def get_user(telegram_id: int) -> User | None:
 
 def all_users() -> list[User]:
     """Only real (non-seeded) users, since those are the only ones we can message."""
-    return [u for u in _users.values() if u.telegram_id < FAKE_ID_START]
+    return [u for u in _users.values() if not _is_fake(u.telegram_id)]
 
 
 def save_item(item: ExtractedItem, owner_id: int, is_public: bool = False) -> Item:
@@ -339,6 +344,17 @@ def set_quota(item_id: int, telegram_id: int, quota: int | None) -> Item:
         raise PermissionError("Only the member who published this item can set its quota")
     item.quota = quota
     return item
+
+
+def promote_cohorts(telegram_ids: list[int] | None = None) -> list[tuple[User, Cohort]]:
+    nxt = {Cohort.Y1: Cohort.Y2, Cohort.Y2: Cohort.Y3, Cohort.Y3: Cohort.Y4}
+    promoted = []
+    for uid, user in sorted(_users.items()):
+        if (telegram_ids is None or uid in telegram_ids) and user.cohort in nxt:
+            old = user.cohort
+            user.cohort = nxt[old]
+            promoted.append((user, old))
+    return promoted
 
 
 def savers_of(item_id: int) -> list[int]:

@@ -21,6 +21,7 @@ A Telegram bot for **NTU Turing AI Scholars Programme (TAISP)** scholars, who dr
 | 🎯 **Quota & demand** | Publishers can tap **🎯 Set Quota** in `/browse` (or `quota: 3` in ✏️ Edit). Every item shows its anonymised cohort count, plus **⚠️ Oversubscribed (12 saved · 3 slots)** when saves exceed the quota, or **🔥 High demand** at 10+ saves with no quota. **✅ Accept is never blocked**: each scholar decides. |
 | 🗑️ **Unpublish** | The publisher sees **🗑️ Unpublish** in `/browse`. It removes the item from `/browse` for everyone (it stays on the publisher's `/mylist` only if they had accepted it). Anyone who had saved it keeps a private copy and gets a message. |
 | ⌛ **Expired items** | Past-deadline items disappear from `/browse` and `/mylist` automatically, but stay in the database so a late "deadline extended" post can still update them. |
+| 🎓 **New academic year** | **Y1s are never asked to be mentors** at `/start` (they haven't done exchanges or internships yet). Every **1 August** (start of NTU's academic year) everyone moves up a year automatically (Y1→Y2→Y3→Y4; Y4 stays). Each scholar gets a "🎓 You're now Y2" message, and anyone who isn't a mentor yet is invited with **🙋 Yes, I'll mentor / Not now**. It never promotes twice, and catches up if the bot was off that day. The date is `NEW_YEAR_MONTH/DAY` in `bot/academic_year.py`. |
 | 🔥 **Crunch weeks** | Warns when 4+ deadlines land in the same week. |
 | ☀️ **/reminders_now** (daily) | The urgent list: due within 3 days (plus your 🔴 High items this week), sorted by priority. Pushed automatically every day at 08:00 SGT. |
 | 📅 **/digest_now** (weekly) | The big picture: one month ahead, split into **Relevant now / Start preparing** for your cohort, with crunch-week warnings. Pushed automatically every Sunday. Private items never appear in anyone else's views. |
@@ -59,7 +60,7 @@ open -e .env
 | `DB_PATH` | `bot.db` |
 | `USE_FAKE_DATA` | *(optional)* Leave it out or set `0` for the real bot. Set `1` for an **offline backup**: in-memory fake data plus fake AI, with no Gemini needed (resets on restart). |
 
-`.env`, `bot.db` and `bot/priority_prefs.json` hold private data. **Never commit them.**
+`.env`, `bot.db`, `bot/priority_prefs.json` and `bot/academic_year.json` hold private/runtime data. **Never commit them.**
 
 ## Run
 
@@ -83,6 +84,8 @@ After re-seeding, delete `bot/priority_prefs.json` and run `/start` again in Tel
 | `/reminders_now` | ☀️ Daily urgent reminder now (due within 3 days, by priority). `/remind_now` also works. |
 | `/digest_now` | 📅 Weekly digest now (Relevant now / Start preparing) |
 | `/cancel` | Stop an Edit / Fix / Ask in progress |
+| `/demo_push` | Demo only: fires the **real** automatic jobs (8:00 AM daily reminder + Sunday weekly digest) in 20 s for every subscribed scholar. Optional delay: `/demo_push 60` |
+| `/demo_new_year` | Demo only: moves just **you** up one year, as 1 August would, and shows the mentor invitation |
 | `/demo_setup` | Demo only: copies the seeded demo coursework onto your list; if you're a senior, links you to every public item so you receive "Ask a senior" pings |
 
 **Database upgrades are automatic.** When a new column is added (like the 📎 Original Message columns or `items.quota`), `data/db.py` adds it to your existing `bot.db` the next time the bot starts. You don't need to re-seed.
@@ -146,7 +149,7 @@ UPDATE from TAISP Office: The sign-up deadline for the TAISP Y2 Research Showcas
 | 2:40 | **A:** **🙋 Ask a senior** on Berkeley → "How hard was the essay?" | **B buzzes** with the question |
 | 3:00 | **A:** send a **real NTULearn screenshot** of an upcoming assignment/quiz | Clean title with module code + weightage (add a caption if they're not visible), 🏛 NTU tag, deadline |
 | 3:30 | **A:** `/mylist` → **🔼 Priority** on it → **✏️ Edit** → `time: 2pm` → **📎 Original Message** → **✅ Done** on the quiz | Sorted High → Low; edits in place; bot replies to the exact screenshot |
-| 4:10 | **A:** `/reminders_now`, then `/digest_now` | ☀️ Daily urgent list (priority-sorted) · 📅 weekly **Relevant now / Start preparing** + crunch warning |
+| 4:10 | **A:** `/demo_push`, then put the phone down. "Normally this arrives at 8 AM and on Sundays, so I've brought it forward" | ~20 s later **both phones buzz on their own**: ☀️ daily urgent list (priority-sorted), then 📅 weekly **Relevant now / Start preparing** + crunch warning. Fallback: `/reminders_now`, `/digest_now` |
 | 4:40 | "Sem 2 ready: one Python process + SQLite, runs on any small server; the TAISP Office can publish to /browse today." | — |
 
 **On-stage tips**

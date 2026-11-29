@@ -70,7 +70,7 @@ class DatabaseChecks(unittest.TestCase):
                      'items_for_user', 'public_items', 'update_item', 'change_log_for',
                      'accept_public_item', 'savers_of', 'save_count', 'seniors_for',
                      'record_senior_ping', 'set_original', 'original_for', 'originals_for',
-                     'publish_item', 'unpublish_item', 'set_quota'):
+                     'publish_item', 'unpublish_item', 'set_quota', 'promote_cohorts'):
             with self.subTest(function=name):
                 self.assertEqual(inspect.signature(getattr(db, name), eval_str=True),
                                  inspect.signature(getattr(contract, name), eval_str=True))
@@ -239,6 +239,20 @@ class DatabaseChecks(unittest.TestCase):
         with db._connect() as connection:
             connection.execute('ALTER TABLE items DROP COLUMN quota')
         self.assertIsNone(db.get_item(self.exchange.id).quota)    # reconnecting re-adds it
+
+    def test_promote_cohorts(self) -> None:
+        """New academic year: everyone moves up one year; Y4 stays; can target one user."""
+        db.save_user(User(111, 'Fresh Y1', Cohort.Y1, False))
+        db.save_user(User(444, 'Final Y4', Cohort.Y4, True))
+        only = db.promote_cohorts([111])
+        self.assertEqual([(user.telegram_id, user.cohort, old) for user, old in only], [(111, Cohort.Y2, Cohort.Y1)])
+        self.assertEqual(db.get_user(self.user_id).cohort, Cohort.Y2)        # untouched
+        everyone = {user.telegram_id: (old, user.cohort) for user, old in db.promote_cohorts()}
+        self.assertEqual(everyone[111], (Cohort.Y2, Cohort.Y3))
+        self.assertEqual(everyone[self.user_id], (Cohort.Y2, Cohort.Y3))
+        self.assertNotIn(444, everyone)                                       # Y4 stays Y4
+        self.assertEqual(db.get_user(444).cohort, Cohort.Y4)
+        self.assertTrue(db.get_user(444).is_senior)                           # other fields kept
 
     def test_accepts_cohort_filters_and_counts(self) -> None:
         """Repeated accepts are harmless; count displays return cohort totals."""

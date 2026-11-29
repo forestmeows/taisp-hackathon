@@ -428,6 +428,30 @@ def set_quota(item_id: int, telegram_id: int, quota: int | None) -> Item:
         return _require_item(connection, item_id)
 
 
+NEXT_COHORT = {'Y1': 'Y2', 'Y2': 'Y3', 'Y3': 'Y4'}   # Y4 is the final year and stays Y4
+
+
+def promote_cohorts(telegram_ids: list[int] | None = None) -> list[tuple[User, Cohort]]:
+    """New academic year: move users up one year (Y1→Y2→Y3→Y4; Y4 stays).
+    None = everyone; or pass specific ids (used by /demo_new_year).
+    Returns [(updated_user, old_cohort)] for each user who moved up."""
+    with _connect() as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        rows = connection.execute('SELECT * FROM users ORDER BY telegram_id').fetchall()
+        if telegram_ids is not None:
+            wanted = set(telegram_ids)
+            rows = [row for row in rows if row['telegram_id'] in wanted]
+        promoted = []
+        for row in rows:
+            new = NEXT_COHORT.get(row['cohort'])
+            if new is None:
+                continue
+            connection.execute('UPDATE users SET cohort = ? WHERE telegram_id = ?', (new, row['telegram_id']))
+            updated = connection.execute('SELECT * FROM users WHERE telegram_id = ?', (row['telegram_id'],)).fetchone()
+            promoted.append((_user(updated), Cohort(row['cohort'])))
+        return promoted
+
+
 def savers_of(item_id: int) -> list[int]:
     """telegram_ids of everyone who saved/accepted this item (for update notifications)."""
     with _connect() as connection:

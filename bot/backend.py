@@ -37,6 +37,7 @@ if USE_FAKE_DATA:
         get_item, get_user, items_for_user, original_for, originals_for,
         public_items, publish_item, record_senior_ping, save_count, save_item, save_user,
         savers_of, seniors_for, set_original, set_quota, unpublish_item, update_item, weekly_digest,
+        promote_cohorts,
     )
     DEMO_USER_ID = None
 else:
@@ -48,7 +49,7 @@ else:
         accept_public_item, all_users, change_log_for, get_item, get_user,
         items_for_user, original_for, originals_for, public_items, publish_item,
         record_senior_ping, save_count, save_item, save_user, savers_of,
-        seniors_for, set_original, set_quota, unpublish_item, update_item,
+        seniors_for, set_original, set_quota, unpublish_item, update_item, promote_cohorts,
     )
     from data.digests import weekly_digest  # noqa: F401
     from data.planner import check_clash, crunch_weeks  # noqa: F401
@@ -57,13 +58,16 @@ else:
 # Gemini errors carry a message that is safe to show to users.
 from ai.gemini import GeminiError  # noqa: E402,F401
 
-# Seeded demo accounts use made-up Telegram ids from 900000000 up. Telegram can't
+# Seeded demo accounts use made-up Telegram ids in ONE narrow block: 900,000,000-900,000,999
+# (data/seed.py uses 900000001-900000017). Real Telegram ids are usually 10 digits
+# (e.g. 5341584565), so a plain ">= 900,000,000" check would wrongly skip real people. Telegram can't
 # deliver to them, so the bot treats them as "simulated" and skips them for digests.
 FAKE_ID_START = 900_000_000
+FAKE_ID_END = 900_001_000   # exclusive
 
 
 def is_demo_account(telegram_id: int) -> bool:
-    return telegram_id >= FAKE_ID_START
+    return FAKE_ID_START <= telegram_id < FAKE_ID_END
 
 
 # ---------------------------------------------------------------------------

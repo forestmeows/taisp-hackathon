@@ -17,6 +17,9 @@ any input   -> extract() -> (low confidence? "Confirm?") -> find_match()
 📎 Original Message -> every save remembers the user's own message (forward / text / screenshot),
                   so /mylist can reply to it later
 /demo_setup -> DEMO ONLY: copy the seeded demo coursework onto your list
+/demo_push  -> DEMO ONLY: run the real 08:00 / Sunday push jobs in ~20 s, for everyone
+1 August     -> everyone moves up a year (Y1→Y2→Y3→Y4) and is invited to be a senior mentor
+               (/demo_new_year shows this for just you). Y1s are never asked at /start.
 
 Every AI/data call goes through bot/backend.py (never ai/ or data/ directly).
 Expired items (deadline already passed) are hidden from /mylist, /browse and reminders.
@@ -42,7 +45,7 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
-from bot import backend, priority
+from bot import academic_year, backend, priority
 from bot import messages as msg
 from bot.editing import CLEAR, EditError, parse_edit, parse_quota
 from shared.contract import (
@@ -146,6 +149,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def _on_cohort(update: Update, context: ContextTypes.DEFAULT_TYPE, value: str) -> None:
+    if value == Cohort.Y1.value:
+        # Y1s haven't done exchanges/internships yet, so they can't be senior mentors:
+        # skip the question. They're asked automatically when they move up to Y2.
+        await _finish_onboarding(update, Cohort.Y1, is_senior=False)
+        return
     context.user_data["cohort"] = value
     await update.callback_query.edit_message_text(
         f"Cohort: <b>{value}</b> ✅\n\n{msg.ASK_SENIOR_OPT_IN}",
@@ -158,16 +166,25 @@ async def _on_senior(update: Update, context: ContextTypes.DEFAULT_TYPE, value: 
     if cohort is None:
         await update.callback_query.edit_message_text("That menu expired — please tap /start again.")
         return
+    await _finish_onboarding(update, Cohort(cohort), is_senior=(value == "yes"))
+
+
+async def _finish_onboarding(update: Update, cohort: Cohort, is_senior: bool) -> None:
     tg_user = update.effective_user
     existing = backend.get_user(tg_user.id)
     user = backend.save_user(User(
         telegram_id=tg_user.id,
         name=tg_user.first_name,
-        cohort=Cohort(cohort),
-        is_senior=(value == "yes"),
+        cohort=cohort,
+        is_senior=is_senior,
         joined_at=existing.joined_at if existing else None,
     ))
-    senior_line = "You're a senior mentor 🙋 — juniors can ping you.\n" if user.is_senior else ""
+    if user.is_senior:
+        senior_line = "You're a senior mentor 🙋 — juniors can ping you.\n"
+    elif user.cohort == Cohort.Y1:
+        senior_line = "🌱 When you move up to Y2 next academic year, I'll ask if you'd like to be a senior mentor.\n"
+    else:
+        senior_line = ""
     await update.callback_query.edit_message_text(
         f"🎉 <b>Welcome to the TAISP community, {msg.esc(user.name)}!</b> ({user.cohort.value})\n"
         f"{senior_line}\n{msg.HELP}",
@@ -897,6 +914,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _on_share(update, user, int(value))
     elif action == "ch":
         await _on_choice(update, context, user, value)
+    elif action == "mentor":
+        await _on_mentor(update, user, value)
     elif action == "unpub":
         await _on_unpublish(update, context, user, int(value))
     elif action == "quota":
@@ -1045,6 +1064,27 @@ async def send_weekly_digests(context: ContextTypes.DEFAULT_TYPE) -> None:
             await _safe_send(context, user.telegram_id, backend.weekly_digest(user.telegram_id), html=False)
 
 
+async def demo_push(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/demo_push [seconds] — DEMO ONLY: fire the REAL scheduled jobs (the same ones that run at
+    08:00 daily and on Sundays) in a few seconds, for every subscribed scholar. Nobody types
+    anything when they arrive: that's the automatic push, just brought forward."""
+    user = await _require_user(update)
+    if user is None:
+        return
+    if context.job_queue is None:
+        await update.effective_message.reply_text("Scheduling isn't available: install python-telegram-bot[job-queue].")
+        return
+    try:
+        delay = max(5, min(300, int(context.args[0]))) if context.args else 20
+    except ValueError:
+        delay = 20
+    context.job_queue.run_once(send_daily_digests, when=delay, name="demo_daily")
+    context.job_queue.run_once(send_weekly_digests, when=delay + 8, name="demo_weekly")
+    await update.effective_message.reply_text(
+        f"⏰ Scheduled the automatic pushes: ☀️ daily reminder in {delay}s and 📅 weekly digest in {delay + 8}s, "
+        "to every subscribed scholar. (Normally 8:00 AM daily and Sundays.) Put the phone down and wait.")
+
+
 async def demo_setup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/demo_setup — DEMO ONLY: copy the seeded demo coursework onto your list."""
     user = await _require_user(update)
@@ -1068,6 +1108,59 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "ask_item", "edit_item", "quota_item", "choices"):
         context.user_data.pop(key, None)
     await update.effective_message.reply_text("👌 Cancelled.")
+
+
+# ---------------------------------------------------------------------------
+# New academic year: everyone moves up one year + mentor invitation
+# ---------------------------------------------------------------------------
+async def check_new_academic_year(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Runs daily (main.py). Once per academic year (1 Aug), promotes everyone and tells them."""
+    if not academic_year.promotion_due(_now().date()):
+        return
+    promoted = backend.promote_cohorts()
+    log.info("New academic year: promoted %d users", len(promoted))
+    for user, old in promoted:
+        if not backend.is_demo_account(user.telegram_id):
+            await _send_new_year(context, user, old)
+
+
+async def _send_new_year(context: ContextTypes.DEFAULT_TYPE, user: User, old: Cohort) -> None:
+    try:
+        await context.bot.send_message(
+            chat_id=user.telegram_id, text=msg.format_new_year(user, old), parse_mode=HTML,
+            reply_markup=None if user.is_senior else msg.mentor_buttons())
+    except TelegramError as error:
+        log.info("New-year message to %s failed: %s", user.telegram_id, error)
+
+
+async def demo_new_year(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/demo_new_year — DEMO ONLY: move just YOU up one year, as 1 August would."""
+    user = await _require_user(update)
+    if user is None:
+        return
+    promoted = backend.promote_cohorts([user.telegram_id])
+    if not promoted:
+        await update.effective_message.reply_text("🎓 You're already in your final year (Y4) — nothing to move up.")
+        return
+    new_user, old = promoted[0]
+    await update.effective_message.reply_text(
+        msg.format_new_year(new_user, old), parse_mode=HTML,
+        reply_markup=None if new_user.is_senior else msg.mentor_buttons())
+
+
+async def _on_mentor(update: Update, user: User, value: str) -> None:
+    """Answer to the new-year 'Want to be a senior mentor?' question."""
+    query = update.callback_query
+    if user.cohort == Cohort.Y1:
+        await _quietly(query.edit_message_reply_markup(None))
+        return
+    backend.save_user(User(user.telegram_id, user.name, user.cohort, value == "yes", user.joined_at))
+    if value == "yes":
+        text = (f"🙋 <b>You're now a senior mentor</b> ({user.cohort.value})! Juniors can ping you about "
+                "things you've done. Change this anytime with /start.")
+    else:
+        text = f"👍 No problem — you're {user.cohort.value}. You can become a mentor anytime with /start."
+    await _quietly(query.edit_message_text(text, parse_mode=HTML))
 
 
 # ---------------------------------------------------------------------------
