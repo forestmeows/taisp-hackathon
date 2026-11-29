@@ -1,11 +1,521 @@
-"""scripts/try_data.py — test the database/digests without the bot. Owner: Dev 2.
-Run with: python -m scripts.try_data"""
+"""Repeatable data checks without Telegram or Gemini. Owner: Dev 2.
+
+Run from the repo root: python -m scripts.try_data
+Uses a disposable database, regardless of DB_PATH in the shell or .env.
+Storage, planner and digest failures exit with a nonzero status. No messages
+are sent: the final previews are plain text printed to your terminal.
+"""
+
+import inspect
+import io
+import os
+import sqlite3
+import sys
+import unittest
+from contextlib import redirect_stdout
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from data import db, digests, planner
+from data import seed as seed_module
+from shared import contract
+from shared.contract import Cohort, ExtractedItem, Kind, Source, User
+
+
+FIXED_NOW = datetime(2026, 11, 29, 12, tzinfo=db.SGT)
+TABLES = ('users', 'items', 'user_items', 'change_log',
+          'cohort_events', 'senior_links', 'senior_pings')
+
+
+def _seed_quietly() -> None:
+    with redirect_stdout(io.StringIO()):
+        seed_module.seed()
+
+
+def _snapshot() -> dict[str, list[tuple]]:
+    """Capture all records to check whether a failed write changed anything."""
+    with db._connect() as connection:
+        return {table: [tuple(row) for row in connection.execute(
+            f'SELECT * FROM {table} ORDER BY rowid',
+        )] for table in TABLES}
+
+
+def _drop_test_trigger(name: str) -> None:
+    # Names come only from the fixed strings in our tests.
+    with db._connect() as connection:
+        connection.execute(f'DROP TRIGGER IF EXISTS {name}')
+
+
+class DatabaseChecks(unittest.TestCase):
+    """Each test owns a temporary database, including when run via unittest."""
+
+    def setUp(self) -> None:
+        folder = self.enterContext(TemporaryDirectory(prefix='taisp-db-test-'))
+        self.enterContext(patch.dict(os.environ, {'DB_PATH': str(Path(folder) / 'test.db')}))
+        # Freeze the seed clock so snapshots and weekday checks are repeatable.
+        self.clock = self.enterContext(patch.object(seed_module, 'datetime'))
+        self.clock.now.return_value = FIXED_NOW
+        _seed_quietly()
+        self.user_id = seed_module.DEMO_USER_ID
+        self.peer_id = seed_module.COHORT_PEER_IDS[0]
+        self.exchange = next(item for item in db.public_items() if 'Berkeley' in item.title)
+        self.private = next(item for item in db.items_for_user(self.user_id) if not item.is_public)
+
+    def test_contract_and_missing_records(self) -> None:
+        """Public signatures stay compatible; missing lookups return empty results."""
+        for name in ('save_user', 'get_user', 'all_users', 'save_item', 'get_item',
+                     'items_for_user', 'public_items', 'update_item', 'change_log_for',
+                     'accept_public_item', 'savers_of', 'save_count', 'seniors_for',
+                     'record_senior_ping'):
+            with self.subTest(function=name):
+                self.assertEqual(inspect.signature(getattr(db, name), eval_str=True),
+                                 inspect.signature(getattr(contract, name), eval_str=True))
+        self.assertIsNone(db.get_user(-1))
+        self.assertIsNone(db.get_item(-1))
+        self.assertEqual(db.items_for_user(-1), [])
+        self.assertEqual(db.change_log_for(-1), [])
+        self.assertEqual(db.savers_of(-1), [])
+        self.assertEqual(db.seniors_for(-1), [])
+        self.assertEqual(db.save_count(-1), 0)
+
+    def test_user_profile_preserves_join_date(self) -> None:
+        """Updating a subscriber keeps their ID and original join date."""
+        original = db.get_user(self.user_id)
+        saved = db.save_user(User(self.user_id, "Demo O'Neil", Cohort.Y3, True))
+        self.assertEqual(saved.joined_at, original.joined_at)
+        self.assertEqual(db.get_user(self.user_id), saved)
+        self.assertEqual(saved.cohort, Cohort.Y3)
+        self.assertTrue(saved.is_senior)
+        self.assertEqual(len(db.all_users()), 12)
+
+    def test_item_round_trip_dates_and_owner_save(self) -> None:
+        """Items retain their fields, use SGT and put undated entries last."""
+        db.save_user(User(42, 'Round-trip tester', Cohort.Y1))
+        extracted = ExtractedItem(
+            "Research '26", Kind.OPPORTUNITY, Source.NTU,
+            deadline=datetime(2026, 12, 5, 15, 59, tzinfo=timezone.utc),
+            details='A research project', action_needed='Apply', org_or_module='Demo Lab',
+            link='https://example.com/research', cohort_tags=[Cohort.Y1, Cohort.Y2],
+        )
+        saved = db.save_item(extracted, 42)
+        self.assertEqual(db.get_item(saved.id), saved)
+        self.assertEqual(saved.deadline, datetime(2026, 12, 5, 23, 59, tzinfo=db.SGT))
+        for field in ('title', 'kind', 'source', 'details', 'action_needed',
+                      'org_or_module', 'link', 'cohort_tags'):
+            self.assertEqual(getattr(saved, field), getattr(extracted, field))
+        self.assertEqual(db.savers_of(saved.id), [42])
+        self.assertEqual(saved.created_at.utcoffset(), timedelta(hours=8))
+        undated = db.save_item(replace(extracted, title='Undated', deadline=None), 42)
+        earlier = db.save_item(replace(extracted, title='Earlier', deadline=datetime(2026, 12, 4)), 42)
+        self.assertEqual([item.id for item in db.items_for_user(42)], [earlier.id, saved.id, undated.id])
+
+    def test_privacy_and_invalid_writes(self) -> None:
+        """Private coursework cannot appear on another list or become public."""
+        private_ids = {item.id for item in db.items_for_user(self.user_id) if not item.is_public}
+        self.assertEqual(len(private_ids), 4)
+        for user in db.all_users():
+            if user.telegram_id != self.user_id:
+                self.assertTrue(private_ids.isdisjoint(item.id for item in db.items_for_user(user.telegram_id)))
+        for cohort in (None, *Cohort):
+            self.assertTrue(private_ids.isdisjoint(item.id for item in db.public_items(cohort)))
+        with self.assertRaises(PermissionError):
+            db.accept_public_item(self.peer_id, self.private.id)
+        with self.assertRaises(PermissionError):
+            db.update_item(self.private.id, {'title': (self.private.title, 'Leaked')}, self.peer_id)
+        with self.assertRaises(sqlite3.IntegrityError), db._connect() as connection:
+            connection.execute('INSERT INTO user_items VALUES (?, ?, ?)',
+                               (self.peer_id, self.private.id, FIXED_NOW.isoformat()))
+        for kind, source in ((Kind.ASSIGNMENT, Source.NTU), (Kind.EVENT, Source.PERSONAL)):
+            with self.subTest(kind=kind, source=source), self.assertRaises(ValueError):
+                db.save_item(ExtractedItem('Must stay private', kind, source), self.user_id, True)
+        with self.assertRaises(ValueError):
+            db.save_item(ExtractedItem('Unknown owner', Kind.EVENT, Source.NTU), -1)
+        with self.assertRaises(sqlite3.IntegrityError), db._connect() as connection:
+            connection.execute('INSERT INTO user_items VALUES (?, ?, ?)',
+                               (-1, self.exchange.id, FIXED_NOW.isoformat()))
+
+    def test_accepts_cohort_filters_and_counts(self) -> None:
+        """Repeated accepts are harmless; count displays return cohort totals."""
+        self.assertEqual(db.save_count(self.exchange.id, Cohort.Y2), 9)
+        before = db.save_count(self.exchange.id)
+        db.accept_public_item(self.peer_id, self.exchange.id)
+        db.accept_public_item(self.peer_id, self.exchange.id)
+        self.assertEqual(db.save_count(self.exchange.id), before)
+        senior_id = seed_module.INTERNSHIP_SENIOR_ID
+        db.accept_public_item(senior_id, self.exchange.id)
+        self.assertEqual(db.save_count(self.exchange.id), before + 1)
+        self.assertIn(senior_id, db.savers_of(self.exchange.id))
+        self.assertNotIn(self.exchange.id, [item.id for item in db.public_items(Cohort.Y2)])
+        generic = db.save_item(ExtractedItem('All cohorts', Kind.EVENT, Source.NTU), self.user_id, True)
+        for cohort in Cohort:
+            self.assertIn(generic.id, [item.id for item in db.public_items(cohort)])
+
+    def test_shared_updates_and_history(self) -> None:
+        """An update reaches every saver and records accurate before/after values."""
+        later = self.exchange.deadline + timedelta(days=7)
+        updated = db.update_item(self.exchange.id, {
+            'deadline': (self.exchange.deadline, later),
+            'details': (self.exchange.details, 'Extended deadline'),
+        }, self.peer_id)
+        for user_id in (self.user_id, self.peer_id):
+            self.assertIn(updated, db.items_for_user(user_id))
+        history = db.change_log_for(updated.id)
+        self.assertEqual(len(history), 2)
+        self.assertEqual(history[0].field_name, 'deadline')
+        self.assertEqual(history[0].old_value, self.exchange.deadline.isoformat())
+        self.assertEqual(history[0].new_value, later.isoformat())
+        self.assertTrue(all(entry.changed_by == self.peer_id for entry in history))
+        self.assertEqual(db.update_item(updated.id, {}, self.user_id), updated)
+        db.update_item(updated.id, {'title': (updated.title, updated.title)}, self.user_id)
+        self.assertEqual(len(db.change_log_for(updated.id)), 2)
+        with self.assertRaises(ValueError):
+            db.update_item(updated.id, {'deadline': (self.exchange.deadline, None)}, self.user_id)
+        with self.assertRaises(ValueError):
+            db.update_item(updated.id, {'owner_id': (updated.owner_id, self.user_id)}, self.user_id)
+
+    def test_nullable_dates_and_cohort_updates(self) -> None:
+        """Unknown deadlines and changed cohort tags survive storage and history."""
+        item = db.save_item(ExtractedItem('No date yet', Kind.EVENT, Source.NTU), self.user_id)
+        dated = db.update_item(item.id, {'deadline': (None, FIXED_NOW)}, self.user_id)
+        updated = db.update_item(item.id, {
+            'deadline': (dated.deadline, None), 'cohort_tags': ([], [Cohort.Y2]),
+        }, self.user_id)
+        self.assertIsNone(updated.deadline)
+        self.assertEqual(updated.cohort_tags, [Cohort.Y2])
+        history = db.change_log_for(item.id)
+        self.assertEqual(history[0].old_value, 'null')
+        self.assertEqual(history[1].new_value, 'null')
+
+    def test_senior_links_and_opt_in(self) -> None:
+        """Only linked, opted-in seniors can receive recorded advice requests."""
+        senior_id = seed_module.EXCHANGE_SENIOR_ID
+        self.assertEqual([user.telegram_id for user in db.seniors_for(self.exchange.id)], [senior_id])
+        db.record_senior_ping(self.user_id, senior_id, self.exchange.id, '  How do I prepare?  ')
+        with db._connect() as connection:
+            row = connection.execute('SELECT * FROM senior_pings').fetchone()
+            self.assertEqual((row['from_id'], row['senior_id'], row['item_id'], row['question']),
+                             (self.user_id, senior_id, self.exchange.id, 'How do I prepare?'))
+        with self.assertRaises(ValueError):
+            db.record_senior_ping(self.user_id, seed_module.INTERNSHIP_SENIOR_ID, self.exchange.id, 'Question')
+        with self.assertRaises(ValueError):
+            db.record_senior_ping(self.user_id, senior_id, self.exchange.id, ' ')
+        with self.assertRaises(PermissionError):
+            db.record_senior_ping(self.user_id, senior_id, self.private.id, 'Question')
+        senior = db.get_user(senior_id)
+        db.save_user(replace(senior, is_senior=False))
+        self.assertEqual(db.seniors_for(self.exchange.id), [])
+        with self.assertRaises(ValueError):
+            db.record_senior_ping(self.user_id, senior_id, self.exchange.id, 'Question')
+
+    def test_failed_writes_roll_back(self) -> None:
+        """A failed history insert or owner-save insert leaves no partial records."""
+        self.addCleanup(_drop_test_trigger, 'test_fail_log')
+        with db._connect() as connection:
+            connection.execute("""CREATE TRIGGER test_fail_log BEFORE INSERT ON change_log
+                                  BEGIN SELECT RAISE(ABORT, 'Simulated history failure'); END""")
+        before = _snapshot()
+        with self.assertRaises(sqlite3.IntegrityError):
+            db.update_item(self.exchange.id, {'title': (self.exchange.title, 'Must roll back')}, self.user_id)
+        self.assertEqual(_snapshot(), before)
+        self.addCleanup(_drop_test_trigger, 'test_fail_save')
+        with db._connect() as connection:
+            connection.execute("""CREATE TRIGGER test_fail_save BEFORE INSERT ON user_items
+                                  BEGIN SELECT RAISE(ABORT, 'Simulated save failure'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            db.save_item(ExtractedItem('Must roll back', Kind.EVENT, Source.NTU), self.user_id)
+        self.assertEqual(_snapshot(), before)
+
+    def test_seed_repeats_and_weekday_deadlines(self) -> None:
+        """Reseeding avoids duplicates; each weekday has future reminders and crunch data."""
+        before = _snapshot()
+        _seed_quietly()
+        self.assertEqual(_snapshot(), before)
+        self.assertEqual(len(db.all_users()), 12)
+        self.assertEqual(len(db.public_items()), 12)
+        for day in range(23, 30):
+            with self.subTest(day=day):
+                now = FIXED_NOW.replace(day=day)
+                self.clock.now.return_value = now
+                _seed_quietly()
+                items = db.items_for_user(self.user_id)
+                monday = now.replace(hour=0) + timedelta(days=7 - now.weekday())
+                clustered = [item for item in items if monday <= item.deadline < monday + timedelta(days=7)]
+                self.assertEqual(sum(item.kind == Kind.ASSIGNMENT for item in clustered), 3)
+                self.assertTrue(any('Berkeley' in item.title for item in clustered))
+                self.assertTrue(all(item.deadline > now for item in items))
+                self.assertTrue(any(item.kind == Kind.EXAM and item.deadline < now + timedelta(days=3)
+                                    for item in items))
+
+    def test_failed_seed_preserves_existing_records(self) -> None:
+        """Even a failure near the end of a reset restores all previous records."""
+        db.save_user(User(43, 'Existing subscriber', Cohort.Y1))
+        before = _snapshot()
+        self.addCleanup(_drop_test_trigger, 'test_fail_seed')
+        with db._connect() as connection:
+            connection.execute("""CREATE TRIGGER test_fail_seed BEFORE INSERT ON senior_links
+                                  BEGIN SELECT RAISE(ABORT, 'Simulated late seed failure'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            _seed_quietly()
+        self.assertEqual(_snapshot(), before)
+        with db._connect() as connection:
+            self.assertEqual(connection.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+    def test_planner_and_digest_contracts(self) -> None:
+        """Planning and digest signatures match the shared contract too."""
+        for function in (planner.check_clash, planner.crunch_weeks,
+                         digests.daily_digest, digests.weekly_digest):
+            self.assertEqual(inspect.signature(function, eval_str=True),
+                             inspect.signature(getattr(contract, function.__name__), eval_str=True))
+
+    def test_clashes_use_sgt_calendar_days_and_exclude_self(self) -> None:
+        """Yesterday/tomorrow count even beyond 24 hours; private lists stay isolated."""
+        db.save_user(User(42, 'Clash tester', Cohort.Y2))
+        target_date = datetime(2026, 12, 1, 0, 15, tzinfo=db.SGT)
+        def save(title, deadline, owner=42):
+            return db.save_item(ExtractedItem(title, Kind.ASSIGNMENT, Source.PERSONAL,
+                                             deadline=deadline), owner)
+        target = save('Target', target_date)
+        previous = save('Previous day', datetime(2026, 11, 30, 0, 1))
+        same = save('Same day', datetime(2026, 12, 1, 20))
+        following = save('Following day', datetime(2026, 12, 2, 23, 59))
+        save('Two days away', datetime(2026, 12, 3))
+        save('Unknown deadline', None)
+        save('Someone else private', target_date, self.peer_id)
+        # Expressing the target in UTC must not change its Singapore clash date.
+        target = replace(target, deadline=target_date.astimezone(timezone.utc))
+        self.assertEqual([item.id for item in planner.check_clash(42, target)],
+                         [previous.id, same.id, following.id])
+        self.assertEqual(planner.check_clash(42, replace(target, deadline=None)), [])
+        self.assertEqual(planner.check_clash(-1, target), [])
+
+    def test_crunch_threshold_horizon_and_accepted_items(self) -> None:
+        """Three deadlines are not crunch; accepting a fourth triggers the warning."""
+        db.save_user(User(42, 'Planner tester', Cohort.Y2))
+        clock = self.enterContext(patch.object(planner, 'datetime'))
+        clock.now.return_value = FIXED_NOW
+        monday = datetime(2026, 11, 30, tzinfo=db.SGT)
+        saved = []
+        for day in (0, 1, 2):
+            saved.append(db.save_item(ExtractedItem(
+                f'Work {day}', Kind.ASSIGNMENT, Source.PERSONAL,
+                deadline=monday + timedelta(days=day, hours=18),
+            ), 42))
+        self.assertEqual(planner.crunch_weeks(42), [])
+        extra = db.save_item(ExtractedItem(
+            'Accepted application', Kind.OPPORTUNITY, Source.NTU,
+            deadline=monday + timedelta(days=3, hours=18),
+        ), self.user_id, True)
+        self.assertEqual(planner.crunch_weeks(42), [])  # Not accepted yet.
+        db.accept_public_item(42, extra.id)
+        # Neither overdue, undated nor far-future entries may add to the count.
+        for title, deadline in (('Overdue', FIXED_NOW - timedelta(seconds=1)),
+                                ('Undated', None), ('Outside horizon', datetime(2027, 1, 4))):
+            db.save_item(ExtractedItem(title, Kind.ASSIGNMENT, Source.PERSONAL,
+                                      deadline=deadline), 42)
+        weeks = planner.crunch_weeks(42)
+        self.assertEqual(len(weeks), 1)
+        self.assertEqual(weeks[0].week_start, monday)
+        self.assertEqual([item.id for item in weeks[0].items], [item.id for item in saved] + [extra.id])
+        self.assertIn('3 submissions', weeks[0].advice)
+        self.assertIn('1 opportunity deadline', weeks[0].advice)
+        self.assertEqual(planner.crunch_weeks(42, weeks_ahead=1), [])
+        self.assertEqual(planner.crunch_weeks(42, weeks_ahead=0), [])
+        self.assertEqual(planner.crunch_weeks(-1), [])
+        with self.assertRaises(ValueError):
+            planner.crunch_weeks(42, weeks_ahead=-1)
+
+    def test_crunch_week_crosses_year_boundary(self) -> None:
+        """Monday-Sunday grouping works across December and January."""
+        db.save_user(User(42, 'Year-end tester', Cohort.Y2))
+        clock = self.enterContext(patch.object(planner, 'datetime'))
+        clock.now.return_value = datetime(2026, 12, 27, 12, tzinfo=db.SGT)
+        for day in (datetime(2026, 12, 28), datetime(2026, 12, 30),
+                    datetime(2026, 12, 31), datetime(2027, 1, 3)):
+            db.save_item(ExtractedItem('Year-end work', Kind.EXAM, Source.PERSONAL,
+                                      deadline=day), 42)
+        weeks = planner.crunch_weeks(42)
+        self.assertEqual(len(weeks), 1)
+        self.assertEqual(weeks[0].week_start, datetime(2026, 12, 28, tzinfo=db.SGT))
+        self.assertIn('03 Jan 2027', weeks[0].week_label)
+
+    def test_daily_window_boundaries_and_privacy(self) -> None:
+        """The exact 72-hour window is inclusive, sorted and private."""
+        db.save_user(User(42, 'Reminder tester', Cohort.Y2))
+        end = FIXED_NOW + timedelta(days=contract.DAILY_WINDOW_DAYS)
+        for title, deadline in (
+            ('Window start', FIXED_NOW), ('Window end', end.astimezone(timezone.utc)),
+            ('Already overdue', FIXED_NOW - timedelta(microseconds=1)),
+            ('Outside reminder window', end + timedelta(microseconds=1)),
+            ('Unconfirmed date', None),
+        ):
+            db.save_item(ExtractedItem(title, Kind.ASSIGNMENT, Source.PERSONAL,
+                                      deadline=deadline, action_needed='Submit the work'), 42)
+        secret = db.save_item(ExtractedItem('Other scholar secret', Kind.ASSIGNMENT,
+                                           Source.PERSONAL, deadline=FIXED_NOW), self.peer_id)
+        text = digests.daily_digest(42, now=FIXED_NOW)
+        self.assertLess(text.index('Window start'), text.index('Window end'))
+        self.assertIn('SGT', text)
+        self.assertIn('Submit the work', text)
+        for title in ('Already overdue', 'Outside reminder window', 'Unconfirmed date', secret.title):
+            self.assertNotIn(title, text)
+        self.assertEqual(digests.daily_digest(42, now=FIXED_NOW.replace(tzinfo=None)), text)
+        clock = self.enterContext(patch.object(digests, 'datetime'))
+        clock.now.return_value = FIXED_NOW
+        self.assertEqual(digests.daily_digest(42), text)
+
+    def test_weekly_cohorts_preparation_privacy_and_clock(self) -> None:
+        """Y2 prepares for Berkeley; warnings use the supplied clock and never leak work."""
+        secret = db.save_item(ExtractedItem('Other scholar secret', Kind.ASSIGNMENT,
+                                           Source.PERSONAL, deadline=FIXED_NOW + timedelta(days=1)),
+                              self.peer_id)
+        # Even an incorrect cohort metadata link cannot publish a private item.
+        with db._connect() as connection:
+            connection.execute('INSERT INTO cohort_events VALUES (?, ?, ?)',
+                               (secret.id, 'Y2', 'Relevant now'))
+        self.assertNotIn(secret.id, db.cohort_stages(Cohort.Y2))
+        clock = self.enterContext(patch.object(planner, 'datetime'))
+        clock.now.return_value = FIXED_NOW + timedelta(days=365)
+        before = _snapshot()
+        text = digests.weekly_digest(self.user_id, now=FIXED_NOW)
+        self.assertEqual(_snapshot(), before)  # Generating a digest only reads records.
+        relevant, preparing = text.split('Start preparing', maxsplit=1)
+        self.assertIn('Y2S1 AI masterclass', relevant)
+        self.assertIn(self.private.title, relevant)
+        self.assertNotIn('Berkeley', relevant)
+        self.assertIn(self.exchange.title, preparing)
+        listings = text.split('Crunch-week warning', maxsplit=1)[0]
+        self.assertEqual(listings.count(self.exchange.title), 1)
+        self.assertIn('Crunch-week warning', text)
+        self.assertIn('3 submissions', text)
+        self.assertNotIn(secret.title, text)
+        senior_digest = digests.weekly_digest(seed_module.EXCHANGE_SENIOR_ID, now=FIXED_NOW)
+        for item in db.items_for_user(self.user_id):
+            if not item.is_public:
+                self.assertNotIn(item.title, senior_digest)
+        self.assertEqual(digests.weekly_digest(self.user_id, now=FIXED_NOW.replace(tzinfo=None)), text)
+
+    def test_weekly_filters_dates_and_saved_cross_cohort_items(self) -> None:
+        """Weekly listings omit distant/undated items and require explicit preparation."""
+        for title, deadline, cohorts in (
+            ('Expired announcement', FIXED_NOW - timedelta(seconds=1), []),
+            ('Distant announcement', datetime(2027, 1, 4, tzinfo=db.SGT), []),
+            ('Undated opportunity', None, []),
+            ('Y4 tag alone', FIXED_NOW + timedelta(days=7), [Cohort.Y4]),
+            ('Lower cohort item', FIXED_NOW + timedelta(days=7), [Cohort.Y1]),
+        ):
+            db.save_item(ExtractedItem(title, Kind.OPPORTUNITY, Source.NTU,
+                                      deadline=deadline, cohort_tags=cohorts), seed_module.PUBLISHER_ID, True)
+        text = digests.weekly_digest(self.user_id, now=FIXED_NOW)
+        for title in ('Expired announcement', 'Distant announcement', 'Lower cohort item',
+                      'Undated opportunity', 'Y4 tag alone'):
+            self.assertNotIn(title, text)
+        self.assertNotIn('Deadline not confirmed', text)
+        lower = next(item for item in db.public_items() if item.title == 'Lower cohort item')
+        db.accept_public_item(self.user_id, lower.id)
+        text = digests.weekly_digest(self.user_id, now=FIXED_NOW)
+        self.assertIn(lower.title, text.split('Start preparing', maxsplit=1)[0])
+
+    def test_weekly_month_boundary_and_far_future_preparation(self) -> None:
+        """The one-month limit handles short/leap months and excludes a next-year exchange."""
+        cases = (
+            (datetime(2027, 1, 31, 12, tzinfo=db.SGT), datetime(2027, 2, 28, 12, tzinfo=db.SGT)),
+            (datetime(2028, 1, 31, 12, tzinfo=db.SGT), datetime(2028, 2, 29, 12, tzinfo=db.SGT)),
+            (datetime(2026, 12, 31, 12, tzinfo=db.SGT), datetime(2027, 1, 31, 12, tzinfo=db.SGT)),
+        )
+        for user_id, (now, end) in enumerate(cases, start=42):
+            with self.subTest(now=now):
+                db.save_user(User(user_id, 'Month-boundary tester', Cohort.Y2))
+                for title, deadline in (
+                    ('Exact month cutoff', end),
+                    ('Outside month cutoff', end + timedelta(microseconds=1)),
+                    ('Next-year exchange', now.replace(year=now.year + 1)),
+                    ('Unconfirmed preparation', None),
+                ):
+                    item = db.save_item(ExtractedItem(
+                        f'{title} {user_id}', Kind.OPPORTUNITY, Source.TAISP,
+                        deadline=deadline, cohort_tags=[Cohort.Y3],
+                    ), seed_module.PUBLISHER_ID, True)
+                    # Both an explicit prep stage and saving the item must still
+                    # respect the month cutoff; neither can bypass it.
+                    db.accept_public_item(user_id, item.id)
+                    with db._connect() as connection:
+                        connection.execute('INSERT INTO cohort_events VALUES (?, ?, ?)',
+                                           (item.id, 'Y2', 'Start preparing'))
+                text = digests.weekly_digest(user_id, now=now)
+                self.assertIn('one month ahead', text)
+                preparing = text.split('Start preparing', maxsplit=1)[1]
+                self.assertIn(f'Exact month cutoff {user_id}', preparing)
+                for title in ('Outside month cutoff', 'Next-year exchange', 'Unconfirmed preparation'):
+                    self.assertNotIn(f'{title} {user_id}', text)
+
+    def test_weekly_crunch_counts_only_deadlines_inside_month(self) -> None:
+        """A fourth deadline outside the month cannot create a digest crunch warning."""
+        db.save_user(User(42, 'Partial-week tester', Cohort.Y2))
+        deadlines = (datetime(2026, 12, 28, 12), datetime(2026, 12, 28, 18),
+                     datetime(2026, 12, 29, 10), datetime(2026, 12, 29, 13))
+        for index, deadline in enumerate(deadlines):
+            db.save_item(ExtractedItem(f'Boundary work {index}', Kind.ASSIGNMENT,
+                                      Source.PERSONAL, deadline=deadline), 42)
+        text = digests.weekly_digest(42, now=FIXED_NOW)  # Ends 29 Dec at 12:00 SGT.
+        self.assertNotIn('Boundary work 3', text)
+        self.assertNotIn('Crunch-week warning', text)
+        db.save_item(ExtractedItem('Fourth deadline inside month', Kind.ASSIGNMENT,
+                                  Source.PERSONAL, deadline=datetime(2026, 12, 29, 12)), 42)
+        text = digests.weekly_digest(42, now=FIXED_NOW)
+        self.assertIn('Crunch-week warning', text)
+        self.assertIn('4 submissions', text)
+
+    def test_empty_and_unsubscribed_digests(self) -> None:
+        """Empty users get readable output, and unknown users are invited to subscribe."""
+        db.save_user(User(42, 'New subscriber', Cohort.Y1))
+        self.assertIn('No deadlines', digests.daily_digest(42, now=FIXED_NOW))
+        self.assertIn('/start', digests.daily_digest(-1, now=FIXED_NOW))
+        self.assertIn('/start', digests.weekly_digest(-1, now=FIXED_NOW))
+        # Far beyond every seeded deadline, both weekly sections are empty.
+        text = digests.weekly_digest(42, now=datetime(2028, 1, 1, tzinfo=db.SGT))
+        self.assertIn('Relevant now', text)
+        self.assertIn('Start preparing', text)
+        self.assertEqual(text.count('Nothing to flag here.'), 2)
+
+
+def _show_previews() -> None:
+    """Print readable examples using the current SGT date, without sending messages."""
+    _seed_quietly()
+    user_id = seed_module.DEMO_USER_ID
+    exchange = next(item for item in db.public_items() if 'Berkeley' in item.title)
+    print('\nPlanner and digest previews:')
+    clashes = planner.check_clash(user_id, exchange)
+    print('\nClash check:')
+    for item in clashes:
+        print(f'- {item.title}: {item.deadline:%d %b %Y, %H:%M} SGT')
+    if not clashes:
+        print('No nearby deadlines.')
+    print('\nCrunch weeks:')
+    weeks = planner.crunch_weeks(user_id)
+    for week in weeks:
+        print(f'- {week.week_label}: {week.advice}')
+    if not weeks:
+        print('No crunch weeks.')
+    print('\n' + digests.daily_digest(user_id))
+    print('\n' + digests.weekly_digest(user_id))
 
 
 def main() -> None:
-    """Seed the DB, then print a daily digest, weekly digest and crunch-week warning."""
-    # TODO (Dev 2)
-    raise NotImplementedError("TODO: Dev 2")
+    """Run isolated database checks, then preview available planning/digest output."""
+    print('Using a disposable test database. Your configured database will not be reset.')
+    # Set DB_PATH before any database call. patch.dict restores the environment
+    # even on failures; TemporaryDirectory removes test data after connections close.
+    with TemporaryDirectory(prefix='taisp-data-check-') as folder:
+        with patch.dict(os.environ, {'DB_PATH': str(Path(folder) / 'test.db')}):
+            suite = unittest.defaultTestLoader.loadTestsFromTestCase(DatabaseChecks)
+            result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(suite)
+            if not result.wasSuccessful():
+                raise SystemExit(1)
+            _show_previews()
+    print('\nStorage, planner and digest checks passed; temporary test database removed.')
 
 
 if __name__ == "__main__":
