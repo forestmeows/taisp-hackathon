@@ -1,17 +1,194 @@
 """ai/extract.py — screenshot/text -> ExtractedItem. Owner: Dev 1."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import date as CalendarDate, datetime, timedelta, timezone
+import json
+import re
+from google.genai import types
 
-from shared.contract import Cohort, ExtractedItem, Kind, Source
+from ai.gemini import GeminiError, generate_json
+from ai.prompts import EXTRACT_PROMPT
+from shared.contract import CONFIDENCE_THRESHOLD, Cohort, ExtractedItem, Kind, Source
 
 
 SGT = timezone(timedelta(hours=8), "SGT")
+TEXT_FIELDS = ("title", "details", "action_needed", "org_or_module", "link")
+PROPERTIES = {
+    **{field: {"type": "STRING"} for field in TEXT_FIELDS},
+    "kind": {"type": "STRING", "enum": [kind.value for kind in Kind]},
+    "source": {"type": "STRING", "enum": [source.value for source in Source]},
+    "deadline": {"type": "STRING", "nullable": True},
+    **{field: {"type": "STRING"} for field in (
+        "cutoff_date", "cutoff_time", "cutoff_excerpt", "source_evidence",
+    )},
+    "cohort_tags": {
+        "type": "ARRAY",
+        "items": {"type": "STRING", "enum": [cohort.value for cohort in Cohort]},
+    },
+    "confidence": {"type": "NUMBER", "minimum": 0, "maximum": 1},
+}
+
+
+def _image_mime_type(data: bytes) -> str:
+    """Identify supported image formats by their file headers."""
+    if not data:
+        raise ValueError("The image is empty. Attach a valid image.")
+    if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 33 and data[12:16] == b"IHDR":
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff") and len(data) >= 10:
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")) and len(data) >= 14:
+        return "image/gif"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP" and len(data) >= 20:
+        return "image/webp"
+    if data[4:8] == b"ftyp" and len(data) >= 16:
+        box_size = min(int.from_bytes(data[:4], "big"), len(data))
+        brands = {data[8:12], *(data[i:i + 4] for i in range(16, box_size - 3, 4))}
+        if brands & {b"heic", b"heix", b"hevc", b"hevx"}:
+            return "image/heic"
+        if brands & {b"mif1", b"msf1"} and not brands & {b"avif", b"avis"}:
+            return "image/heif"
+    raise ValueError("Unrecognised image. Supply a valid JPEG, PNG, GIF, WebP, HEIC or HEIF.")
 
 
 def extract(text: str | None = None, image_bytes: bytes | None = None) -> ExtractedItem:
-    """Turn a forwarded message, pasted text and/or photo into one ExtractedItem.
-    At least one of text / image_bytes is given.
-    Tags Source (reads chat header/sender in screenshots), Kind, cohort, and sets confidence."""
+    """Extract one item from announcement text, an image, or both."""
+    contents = []
+    if text and text.strip():
+        contents.append(types.Part.from_text(text=json.dumps({"announcement": text}, ensure_ascii=False)))
+    if image_bytes is not None:
+        mime_type = _image_mime_type(image_bytes)
+        contents.append(types.Part.from_bytes(data=image_bytes, mime_type=mime_type))
+    if not contents:
+        raise ValueError("Supply announcement text or an image to extract an item.")
+
+    return generate_json(
+        contents,
+        EXTRACT_PROMPT,
+        {"type": "OBJECT", "properties": PROPERTIES, "required": list(PROPERTIES)},
+        validate=lambda data: _parse_item(data, text, image_bytes is not None),
+    )
+
+
+def _normalise_evidence(value: str) -> str:
+    return " ".join(value.casefold().split())
+
+
+def _cutoff_clock(value: str) -> str | None:
+    match = re.fullmatch(
+        r"(\d{1,2})(?:[:.](\d{2})(?::(\d{2}))?)?\s*(am|pm|a\.m\.|p\.m\.)",
+        value.casefold().strip(),
+    )
+    if match:
+        hour, minute, second, period = match.groups()
+        if not 1 <= int(hour) <= 12:
+            return None
+        return f"{int(hour) % 12 + (12 if period.startswith('p') else 0):02}:{minute or '00'}:{second or '00'}"
+    match = re.fullmatch(r"(\d{2}):(\d{2})(?::(\d{2}))?\s*(?:h|hrs)?", value.casefold().strip())
+    if match:
+        hour, minute, second = match.groups()
+        return f"{hour}:{minute}:{second or '00'}"
+    match = re.fullmatch(r"(\d{2})(\d{2})\s*(?:h|hrs)", value.casefold().strip())
+    if match:
+        return f"{match[1]}:{match[2]}:00"
+    return {"midnight": "00:00:00", "noon": "12:00:00"}.get(value.casefold().strip())
+
+
+def _cutoff_day(value: str) -> CalendarDate | None:
+    value = re.sub(r"\s+", " ", value.strip())
+    for pattern in ("%Y-%m-%d", "%d %B %Y", "%d %b %Y", "%B %d, %Y", "%b %d, %Y"):
+        try:
+            return datetime.strptime(value, pattern).date()
+        except ValueError:
+            continue
+    # An unambiguous US-style portal date, e.g. 11/13/26.
+    match = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{2}|\d{4})", value)
+    if match and int(match[2]) > 12:
+        return datetime.strptime(value, "%m/%d/%y" if len(match[3]) == 2 else "%m/%d/%Y").date()
+    return None
+
+
+def _parse_item(data: dict, text: str | None, has_image: bool) -> ExtractedItem:
+    """Validate decoded values and convert them to the shared Python types."""
+    try:
+        if data.keys() != PROPERTIES.keys():
+            raise ValueError
+        if any(not isinstance(data[field], str) for field in TEXT_FIELDS) or not data["title"].strip():
+            raise ValueError
+        data = data.copy()
+        date, time, excerpt, source_evidence = (
+            data.pop(field) for field in ("cutoff_date", "cutoff_time", "cutoff_excerpt", "source_evidence")
+        )
+        if any(not isinstance(value, str) for value in (date, time, excerpt, source_evidence)):
+            raise ValueError
+        confidence = data["confidence"]
+        if type(confidence) not in (int, float) or not 0 <= confidence <= 1:
+            raise ValueError
+        if not isinstance(data["cohort_tags"], list):
+            raise ValueError
+        data["cohort_tags"] = list(dict.fromkeys(Cohort(tag) for tag in data["cohort_tags"]))
+        data["kind"] = Kind(data["kind"])
+        data["source"] = Source(data["source"])
+        if data["kind"] in (Kind.ASSIGNMENT, Kind.EXAM):
+            data["source"] = Source.NTU
+        elif data["source"] is Source.TAISP:
+            source_text = _normalise_evidence(source_evidence)
+            grounded = has_image or source_text in _normalise_evidence(text or "")
+            organiser = re.search(r"\b(taisp|turing ai scholars programme)\b", source_text)
+            audience = re.search(r"\b(only|eligible|scholars only|dear|open to)\b", source_text)
+            if not grounded or not organiser or audience:
+                data["source"] = Source.NTU if re.search(
+                    r"\bntu\b", f"{data['org_or_module']} {data['title']}", re.IGNORECASE,
+                ) else Source.PERSONAL
+                confidence = min(confidence, CONFIDENCE_THRESHOLD - 0.01)
+        deadline = data["deadline"]
+        evidence = _normalise_evidence(excerpt)
+        grounded = bool(evidence) and (has_image or evidence in _normalise_evidence(text or ""))
+        cutoff = re.search(
+            r"\b(deadline|due|closes?|closing|cutoff|cut-off)\b|"
+            r"\bextend\w*\b[^.!?]{0,80}\b(?:nomination|registration|application|submission) period\b|"
+            r"\b(?:register|apply|reply|submit|sign[ -]up|nominate)\b[^.!?]{0,140}\bby\b",
+            evidence,
+        )
+        if data["kind"] is Kind.EXAM:
+            cutoff = grounded
+        data["deadline"] = None
+        if deadline is not None:
+            if not isinstance(deadline, str) or not re.fullmatch(
+                r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})", deadline,
+            ):
+                raise ValueError
+            parsed = datetime.fromisoformat(deadline)
+            clock_evidence = re.search(
+                r"(?<![\w:])" + re.escape(_normalise_evidence(time)) + r"(?![\w:])", evidence,
+            ) if time.strip() else None
+            date_start = evidence.find(_normalise_evidence(date))
+            # A cutoff date in one clause cannot borrow a clock from the event schedule.
+            between = evidence[date_start + len(_normalise_evidence(date)):clock_evidence.start()] if clock_evidence else ""
+            if (
+                grounded and cutoff and date.strip() and time.strip()
+                and date_start >= 0
+                and clock_evidence
+                and (data["kind"] is Kind.EXAM or not re.search(
+                    r"\b(event|workshop|session|talk)\s*(?::|starts|begins|takes place|time|date)|[;!?]",
+                    between,
+                ))
+                and _cutoff_day(date) == parsed.date()
+                and _cutoff_clock(time) == parsed.strftime("%H:%M:%S")
+            ):
+                data["deadline"] = parsed.astimezone(SGT)
+        if data["deadline"] is None and (date or time or excerpt or deadline is not None):
+            confidence = min(confidence, CONFIDENCE_THRESHOLD - 0.01)
+            if grounded and cutoff and evidence not in _normalise_evidence(data["details"]):
+                data["details"] = f"{data['details']} Stated cutoff: {excerpt.strip()}".strip()
+        data["confidence"] = float(confidence)
+        return ExtractedItem(**data)
+    except (ValueError, TypeError, OverflowError):
+        raise GeminiError("Gemini returned an invalid extraction. Please try again.",
+                          category="invalid_response", stage="extraction_fields") from None
+
+
+def fake_extract(text: str | None = None, image_bytes: bytes | None = None) -> ExtractedItem:
+    """Return deterministic fixtures without loading configuration or calling Gemini."""
     # Match whole sample messages so each fixture gives the same result every time.
     sample = " ".join((text or "").casefold().split())
     if sample == "demo: taisp year 2 masterclass":
