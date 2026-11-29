@@ -8,7 +8,7 @@ any input   -> extract() -> (low confidence? "Confirm?") -> find_match()
                 -> no match           -> save_item() to /mylist + clash/crunch check
 /publish    -> the next forward / paste / screenshot (or '/publish <text>', or a photo captioned
                '/publish') goes straight to /browse — NOT onto the publisher's /mylist
-/mylist     -> upcoming items, most important first, each with [🔼 Priority] [✏️ Edit] [✅ Done / Delete]
+/mylist     -> summary + combined paged list; select an item for Priority / Edit / Done
 /browse     -> upcoming public items, 5 per page, with save counts + [Accept] [Ask a senior]
 /reminders_now -> the daily urgent reminder: due within 3 days, by priority (same as the 08:00 push)
 /digest_now    -> the weekly digest: Relevant now vs Start preparing, by cohort (same as Sunday's)
@@ -22,7 +22,8 @@ any input   -> extract() -> (low confidence? "Confirm?") -> find_match()
                (/demo_new_year shows this for just you). Y1s are never asked at /start.
 
 Every AI/data call goes through bot/backend.py (never ai/ or data/ directly).
-Expired items (deadline already passed) are hidden from /mylist, /browse and reminders.
+Expired exams/opportunities are hidden from /mylist. Assignments and uncertain
+types stay visible as overdue. /browse and reminders still exclude expired items.
 
 "Memory" between messages: context.user_data is a dict PTB keeps per user.
     "cohort"        cohort picked during /start (before the senior question)
@@ -57,7 +58,6 @@ log = logging.getLogger(__name__)
 HTML = ParseMode.HTML
 SGT = timezone(timedelta(hours=8), "SGT")
 BROWSE_PAGE_SIZE = 5
-MAX_LIST_MESSAGES = 15            # don't flood the chat if someone has 50 items
 HIGH_PRIORITY_LOOKAHEAD_DAYS = 7  # 🔴 High items show in the daily reminder a week ahead
 PUBLISH_WINDOW = timedelta(minutes=10)  # after /publish, how long the next message counts as "publish this"
 
@@ -81,8 +81,19 @@ def is_upcoming(item: Item, now: datetime | None = None) -> bool:
     return item.deadline is None or _as_sgt(item.deadline) >= (now or _now())
 
 
-def _upcoming_items_for(telegram_id: int) -> list[Item]:
-    return [it for it in backend.items_for_user(telegram_id) if is_upcoming(it)]
+def _my_list_items_for(telegram_id: int, now: datetime | None = None) -> list[Item]:
+    """Hide expired exams/opportunities; retain other types until Done/Delete."""
+    now = now or _now()
+    return [item for item in backend.items_for_user(telegram_id)
+            if is_upcoming(item, now) or item.kind not in (Kind.EXAM, Kind.OPPORTUNITY)]
+
+
+def _expiry_note(item: Item) -> str:
+    if is_upcoming(item):
+        return ''
+    if item.kind in (Kind.EXAM, Kind.OPPORTUNITY):
+        return '\n\n⌛ This deadline has passed, so this item is hidden from /mylist.'
+    return '\n\n⚠️ Overdue: this item stays in /mylist until you mark it Done / Delete.'
 
 
 async def _require_user(update: Update) -> User | None:
@@ -367,8 +378,7 @@ async def _save_new(message: Message, user: User, extracted: ExtractedItem, sour
     level, _ = priority.priority_for(user.telegram_id, item)
     text = msg.format_saved_result(item, clashes, crunch, verb="Saved")
     text += f"\n\nPriority: {priority.BADGE[level]} (change it in /mylist)"
-    if not is_upcoming(item):
-        text += "\n\n⌛ Heads up: this deadline has already passed, so it won't show in /mylist."
+    text += _expiry_note(item)
     share = msg.share_button(item) if is_shareable(item) else None
     await message.reply_text(text, parse_mode=HTML, reply_markup=share)
 
@@ -557,25 +567,53 @@ async def _apply_fix(message: Message, context: ContextTypes.DEFAULT_TYPE, user:
 
 
 # ---------------------------------------------------------------------------
-# /mylist with priority + done buttons (Bugs #1, #2, #3)
+# /mylist: two initial messages, then item controls only when requested
 # ---------------------------------------------------------------------------
 async def my_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/mylist — upcoming items, High -> Medium -> Low, then earliest deadline."""
+    """/mylist — summary plus one combined list message, paged if necessary."""
     user = await _require_user(update)
     if user is None:
         return
-    items = priority.sort_by_priority(user.telegram_id, _upcoming_items_for(user.telegram_id))
-    levels = priority.priorities_for(user.telegram_id, items)
-    originals = backend.originals_for(user.telegram_id)
+    now = _now()
+    items = priority.sort_by_priority(user.telegram_id, _my_list_items_for(user.telegram_id, now), now)
+    levels = priority.priorities_for(user.telegram_id, items, now)
     chat = update.effective_message
-    await chat.reply_text(msg.format_my_list_header(items, levels), parse_mode=HTML)
-    for item in items[:MAX_LIST_MESSAGES]:
-        level, overridden = levels[item.id]
-        await chat.reply_text(msg.format_my_list_item(item, level, overridden), parse_mode=HTML,
-                              reply_markup=msg.my_list_buttons(item, level, item.id in originals))
-    if len(items) > MAX_LIST_MESSAGES:
-        await chat.reply_text(f"…and {len(items) - MAX_LIST_MESSAGES} more (lower priority). "
-                              "Tick some off and run /mylist again.")
+    await chat.reply_text(msg.format_my_list_header(items, levels, now), parse_mode=HTML)
+    text, buttons = _my_list_page(user, 0, items, levels, now)
+    await chat.reply_text(text, parse_mode=HTML, reply_markup=buttons)
+
+
+def _my_list_page(user: User, page: int, items=None, levels=None, now=None):
+    """Rebuild from current saved records when paging; stale buttons stay safe."""
+    now = now or _now()
+    if items is None:
+        items = priority.sort_by_priority(user.telegram_id, _my_list_items_for(user.telegram_id, now), now)
+    if levels is None:
+        levels = priority.priorities_for(user.telegram_id, items, now)
+    pages = msg.my_list_pages(items, levels, now)
+    page = max(0, min(page, len(pages) - 1))
+    start_number = 1 + sum(len(part) for part in pages[:page])
+    return (
+        msg.format_my_list_page(pages[page], levels, page, len(pages), start_number, now),
+        msg.my_list_page_buttons(pages[page], page, len(pages), start_number),
+    )
+
+
+async def _on_list_page(update: Update, user: User, page: int) -> None:
+    text, buttons = _my_list_page(user, page)
+    await _quietly(update.callback_query.edit_message_text(text, parse_mode=HTML, reply_markup=buttons))
+
+
+async def _on_list_item(update: Update, user: User, item_id: int) -> None:
+    item = next((item for item in _my_list_items_for(user.telegram_id) if item.id == item_id), None)
+    if item is None:
+        await update.callback_query.message.reply_text('This item is no longer in your active list.')
+        return
+    level, overridden = priority.priority_for(user.telegram_id, item)
+    await update.callback_query.message.reply_text(
+        msg.format_my_list_item(item, level, overridden), parse_mode=HTML,
+        reply_markup=msg.my_list_buttons(item, level, _has_original(user, item.id)),
+    )
 
 
 def _own_visible_item(user: User, item_id: int) -> Item | None:
@@ -682,8 +720,8 @@ async def _apply_edit(message: Message, context: ContextTypes.DEFAULT_TYPE, user
 
     level, overridden = priority.priority_for(user.telegram_id, updated)
     text = msg.format_edit_done(updated, changes, level if on_list else None)
-    if not is_upcoming(updated):
-        text += "\n\n⌛ This deadline has passed, so it will drop off /mylist."
+    if on_list:
+        text += _expiry_note(updated)
     buttons = (msg.my_list_buttons(updated, level, _has_original(user, updated.id)) if on_list
                else msg.browse_buttons(updated, already_saved=False, is_publisher=True))
     await message.reply_text(text, parse_mode=HTML, reply_markup=buttons)
@@ -902,6 +940,10 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _on_accept(update, user, int(value))
     elif action == "ask":
         await _on_ask(update, context, int(value))
+    elif action == "lp":
+        await _on_list_page(update, user, int(value))
+    elif action == "li":
+        await _on_list_item(update, user, int(value))
     elif action == "pri":
         await _on_priority(update, user, int(value))
     elif action == "del":
