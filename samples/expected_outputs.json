@@ -1,0 +1,190 @@
+{
+  "conventions": {
+    "deadline": "ISO 8601 with Singapore offset when a full cutoff is available, or null when missing or incomplete. For EXAM, the scheduled start is the reminder time.",
+    "confidence": "Illustrative expected scores. Use the 0.7 threshold to check the confirmation flow.",
+    "cohort_tags": "Empty means no supported TAISP year tags. Tags can describe the addressed audience without establishing exclusive eligibility.",
+    "metadata": "Only expected maps to ExtractedItem. Flags, visibility and match pairs are test metadata."
+  },
+  "samples": {
+    "01_taisp_project_recruitment.png": {
+      "expected": {
+        "title": "AI for Bird Bioacoustics Project Recruitment",
+        "kind": "OPPORTUNITY",
+        "source": "TAISP",
+        "deadline": null,
+        "details": "Recruiting around four people for bird sound identification using passive acoustic monitoring. A follow-up asks applicants to apply by Wed 28 Oct.",
+        "action_needed": "Send the poster a brief paragraph on your interest, ideas and past project experience.",
+        "org_or_module": "TAISP Projects",
+        "link": "https://taisp-projects.taisp.workers.dev/projects/ai-for-bird-bioacoustics/",
+        "cohort_tags": [],
+        "confidence": 0.6
+      },
+      "flags": [
+        "The application cutoff is Wed 28 Oct. Year and time are unstated.",
+        "Cohort eligibility is unstated.",
+        "TAISP is identified in the project text. The screenshot obscures the poster identity. Preserve the redactions."
+      ]
+    },
+    "02a_ccds_top_original.txt": {
+      "expected": {
+        "title": "CCDS TOP Subcommittee Recruitment",
+        "kind": "OPPORTUNITY",
+        "source": "NTU",
+        "deadline": null,
+        "details": "Recruitment for Group Leaders, Proggies, Logistics/Bizmag, Safety, PnP and Tech. Original sign-up cutoff is 6 Nov at 23:59.",
+        "action_needed": "Apply using the sign-up form.",
+        "org_or_module": "NTU CCDS",
+        "link": "https://forms.cloud.microsoft/pages/responsepage.aspx?id=SJPOFSq-K0aPwOF2WpsgSgPhTb6dkIpIsAzMbFgeUgBURFUwRklERFNQN1BXSlM1RDhIV0lYS1cyMi4u&route=shorturl",
+        "cohort_tags": [],
+        "confidence": 0.6
+      },
+      "flags": [
+        "The sign-up year is unstated.",
+        "No TAISP year cohort is specified.",
+        "The raw text contains personal contact details. Omit them from the extracted item."
+      ]
+    },
+    "02b_ccds_top_revised.txt": {
+      "expected": {
+        "title": "CCDS TOP Subcommittee Recruitment",
+        "kind": "OPPORTUNITY",
+        "source": "NTU",
+        "deadline": null,
+        "details": "TOP’27 Group Leader sign-ups are extended by one week. The notice also lists the general sign-up cutoff as 6 Nov at 23:59. Group Leader first-choice applicants will be contacted by Week 14, with interviews during the December holidays.",
+        "action_needed": "Apply using the sign-up form. Confirm the Group Leader cutoff if applying for that role.",
+        "org_or_module": "NTU CCDS",
+        "link": "https://forms.cloud.microsoft/pages/responsepage.aspx?id=SJPOFSq-K0aPwOF2WpsgSgPhTb6dkIpIsAzMbFgeUgBURFUwRklERFNQN1BXSlM1RDhIV0lYS1cyMi4u&route=shorturl",
+        "cohort_tags": [],
+        "confidence": 0.5
+      },
+      "flags": [
+        "Extension applies only to Group Leaders. Preserve the original cutoff for every other role.",
+        "No explicit new Group Leader date, time or year is supplied. TOP’27 identifies the orientation edition.",
+        "The job-description link changes. The primary sign-up link stays the same.",
+        "No TAISP year cohort is specified. Omit personal contact details."
+      ]
+    },
+    "03a_nhcc_elections_original.txt": {
+      "expected": {
+        "title": "NHC Club Main Committee Election Nominations",
+        "kind": "OPPORTUNITY",
+        "source": "NHC",
+        "deadline": null,
+        "details": "Nominations close on 26 August 2026. Campaigning runs 29 August to 3 September, the Zoom rally runs 31 August to 3 September, and voting is on 4 September 2026.",
+        "action_needed": "Nominate via the site in the Student Union Elections email and prepare a professional photo and short introduction.",
+        "org_or_module": "NTU Honours College Club Elections Committee",
+        "link": "",
+        "cohort_tags": [],
+        "confidence": 0.6
+      },
+      "flags": [
+        "Nomination cutoff time and URL are missing. Campaign, rally and voting dates are separate.",
+        "Eligibility depends on role and programme membership. No study-year eligibility is stated.",
+        "NHC is the closest source enum for the Honours College Club. The enum comment describes hall messages, so confirm the team's mapping.",
+        "Keep submitted photos and candidate information private."
+      ]
+    },
+    "04_mh1812_ca1.txt.png": {
+      "expected": {
+        "title": "MH1812 CA1",
+        "kind": "EXAM",
+        "source": "PERSONAL",
+        "deadline": "2026-09-19T09:30:00+08:00",
+        "details": "Closed-book test on 19 September 2026, 09:30 to 10:30 SGT. Venue depends on tutorial group.",
+        "action_needed": "Check the assigned venue and attend the test.",
+        "org_or_module": "MH1812",
+        "link": "",
+        "cohort_tags": [],
+        "confidence": 0.95
+      },
+      "visibility": "private",
+      "flags": [
+        "Use the scheduled start for the exam reminder. The end time and entry cutoff are separate.",
+        "PERSONAL is the expected label for a student's module assessment. NTU is plausible if source means issuing institution.",
+        "Tutorial group labels do not establish year eligibility. Keep assessment schedules and any student identifiers private."
+      ]
+    },
+    "05_nh0007_assignment.png": {
+      "expected": {
+        "title": "NH0007 Individual Reflection",
+        "kind": "ASSIGNMENT",
+        "source": "PERSONAL",
+        "deadline": "2026-11-13T23:59:00+08:00",
+        "details": "Individual Reflection due 13 November 2026 at 23:59 SGT.",
+        "action_needed": "Submit the reflection through Turnitin.",
+        "org_or_module": "NH0007",
+        "link": "",
+        "cohort_tags": [],
+        "confidence": 0.95
+      },
+      "visibility": "private",
+      "flags": [
+        "PERSONAL reflects private coursework. NTU is plausible if source means NTULearn provenance.",
+        "The tutorial group is not a TAISP year cohort. Keep the assignment and course-section information out of public and cohort views."
+      ]
+    },
+    "06_taisp_information_session.txt": {
+      "expected": {
+        "title": "TAISP Information Session Ambassador Recruitment",
+        "kind": "OPPORTUNITY",
+        "source": "TAISP",
+        "deadline": null,
+        "details": "Recruiting student ambassadors for 5 December 2026, 10:00 to 13:00 SGT, reporting at 09:15 at Raffles City Convention Centre. Reply by 16 November 2026.",
+        "action_needed": "Reply to the email to sign up.",
+        "org_or_module": "TAISP",
+        "link": "",
+        "cohort_tags": [
+          "Y1",
+          "Y2"
+        ],
+        "confidence": 0.6
+      },
+      "flags": [
+        "The sign-up date is 16 November 2026. No time is given.",
+        "Y1 and Y2 are the addressed audience. The text welcomes different study years, so the tags do not establish exclusive eligibility.",
+        "The body identifies TAISP as organiser but the email has an NHC Club Elections Committee sign-off. Confirm source if needed.",
+        "The actionable item is ambassador recruitment. EVENT is plausible if the record is for the session itself. The exact room is unspecified."
+      ]
+    },
+    "07_ntu_stem_colloquium.png": {
+      "expected": {
+        "title": "When Atoms Shine Together: Understanding and Harnessing Superradiance",
+        "kind": "EVENT",
+        "source": "NTU",
+        "deadline": null,
+        "details": "IAS@NTU STEM Graduate Colloquium on 3 December 2026, 14:30 to 16:00 SGT, at North Spine LT4.",
+        "action_needed": "Register using the QR code on the poster.",
+        "org_or_module": "NTU Institute of Advanced Studies",
+        "link": "",
+        "cohort_tags": [],
+        "confidence": 0.95
+      },
+      "flags": [
+        "No registration cutoff is stated. The date and time are the talk schedule.",
+        "The registration link appears only as a QR code and its destination was not verified.",
+        "Graduate Colloquium is the event series name. TAISP year eligibility is unspecified."
+      ]
+    }
+  },
+  "match_pairs": [
+    {
+      "original": "02a_ccds_top_original.txt",
+      "revised": "02b_ccds_top_revised.txt",
+      "expected_is_same": true,
+      "assertions": [
+        "Preserve the existing item ID.",
+        "Capture the Group Leader extension in details. Do not replace the general deadline with a guessed date.",
+        "Preserve the original cutoff for other roles."
+      ]
+    },
+    {
+      "original": "03a_nhcc_elections_original.txt",
+      "revised": null,
+      "status": "revised input missing from local samples directory",
+      "expected_is_same": true,
+      "assertions": [
+        "Expect the same opportunity across the two formats and wordings as specified. Review the revised file before asserting exact changed fields."
+      ]
+    }
+  ]
+}
