@@ -69,7 +69,8 @@ class DatabaseChecks(unittest.TestCase):
         for name in ('save_user', 'get_user', 'all_users', 'save_item', 'get_item',
                      'items_for_user', 'public_items', 'update_item', 'change_log_for',
                      'accept_public_item', 'savers_of', 'save_count', 'seniors_for',
-                     'record_senior_ping'):
+                     'record_senior_ping', 'set_original', 'original_for', 'originals_for',
+                     'publish_item', 'unpublish_item', 'set_quota', 'promote_cohorts'):
             with self.subTest(function=name):
                 self.assertEqual(inspect.signature(getattr(db, name), eval_str=True),
                                  inspect.signature(getattr(contract, name), eval_str=True))
@@ -126,7 +127,7 @@ class DatabaseChecks(unittest.TestCase):
         with self.assertRaises(PermissionError):
             db.update_item(self.private.id, {'title': (self.private.title, 'Leaked')}, self.peer_id)
         with self.assertRaises(sqlite3.IntegrityError), db._connect() as connection:
-            connection.execute('INSERT INTO user_items VALUES (?, ?, ?)',
+            connection.execute('INSERT INTO user_items (telegram_id, item_id, saved_at) VALUES (?, ?, ?)',
                                (self.peer_id, self.private.id, FIXED_NOW.isoformat()))
         for kind, source in ((Kind.ASSIGNMENT, Source.NTU), (Kind.EVENT, Source.PERSONAL)):
             with self.subTest(kind=kind, source=source), self.assertRaises(ValueError):
@@ -134,8 +135,124 @@ class DatabaseChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             db.save_item(ExtractedItem('Unknown owner', Kind.EVENT, Source.NTU), -1)
         with self.assertRaises(sqlite3.IntegrityError), db._connect() as connection:
-            connection.execute('INSERT INTO user_items VALUES (?, ?, ?)',
+            connection.execute('INSERT INTO user_items (telegram_id, item_id, saved_at) VALUES (?, ?, ?)',
                                (-1, self.exchange.id, FIXED_NOW.isoformat()))
+
+    def test_original_message_reference(self) -> None:
+        """📎 Original: per-user source message, private to that save, removed with it."""
+        self.assertIsNone(db.original_for(self.user_id, self.exchange.id))
+        db.set_original(self.user_id, self.exchange.id, self.user_id, 4242)
+        self.assertEqual(db.original_for(self.user_id, self.exchange.id), (self.user_id, 4242))
+        self.assertEqual(db.originals_for(self.user_id), {self.exchange.id: (self.user_id, 4242)})
+        # Another saver of the same public item has their own (empty) reference.
+        self.assertIsNone(db.original_for(self.peer_id, self.exchange.id))
+        db.set_original(self.user_id, self.exchange.id, None, None)
+        self.assertIsNone(db.original_for(self.user_id, self.exchange.id))
+        self.assertEqual(db.originals_for(self.user_id), {})
+
+    def test_old_database_gets_new_columns(self) -> None:
+        """A bot.db made before the source_* columns existed is upgraded in place."""
+        with db._connect() as connection:
+            connection.execute('PRAGMA foreign_keys = OFF')
+            connection.execute('ALTER TABLE user_items RENAME TO user_items_new')
+            connection.execute('''CREATE TABLE user_items (telegram_id INTEGER NOT NULL,
+                                  item_id INTEGER NOT NULL, saved_at TEXT NOT NULL,
+                                  PRIMARY KEY (telegram_id, item_id))''')
+            connection.execute('''INSERT INTO user_items SELECT telegram_id, item_id, saved_at
+                                  FROM user_items_new''')
+            connection.execute('DROP TABLE user_items_new')
+        before = db.savers_of(self.exchange.id)  # opening a connection runs the upgrade
+        with db._connect() as connection:
+            columns = {row[1] for row in connection.execute('PRAGMA table_info(user_items)')}
+        self.assertTrue({'source_chat_id', 'source_message_id'} <= columns)
+        self.assertEqual(db.savers_of(self.exchange.id), before)
+        db.set_original(self.user_id, self.exchange.id, self.user_id, 7)
+        self.assertEqual(db.original_for(self.user_id, self.exchange.id), (self.user_id, 7))
+
+    def test_publish_item_to_browse(self) -> None:
+        """📢 Share: own opportunities/events go public and leave the publisher's list (count 0)."""
+        mine = db.save_item(ExtractedItem('Hall hackathon', Kind.OPPORTUNITY, Source.NHC), self.peer_id)
+        self.assertNotIn(mine.id, {item.id for item in db.public_items()})
+        with self.assertRaises(PermissionError):
+            db.publish_item(mine.id, self.user_id)          # not the owner
+        published = db.publish_item(mine.id, self.peer_id)
+        self.assertTrue(published.is_public)
+        self.assertEqual(published.owner_id, self.peer_id)
+        self.assertIn(mine.id, {item.id for item in db.public_items()})
+        self.assertEqual(db.save_count(mine.id), 0)
+        self.assertNotIn(mine.id, {item.id for item in db.items_for_user(self.peer_id)})
+        self.assertEqual(db.publish_item(mine.id, self.peer_id).id, mine.id)   # repeat is harmless
+        db.accept_public_item(self.peer_id, mine.id)        # the publisher accepts it like anyone
+        db.accept_public_item(self.user_id, mine.id)
+        self.assertEqual(db.save_count(mine.id), 2)
+        with self.assertRaises(PermissionError):
+            db.update_item(mine.id, {'title': (mine.title, 'Changed by a non-publisher')}, self.user_id)
+        for kind, source in ((Kind.ASSIGNMENT, Source.NTU), (Kind.EXAM, Source.NTU), (Kind.EVENT, Source.PERSONAL)):
+            with self.subTest(kind=kind, source=source):
+                private = db.save_item(ExtractedItem('Stay private', kind, source), self.peer_id)
+                with self.assertRaises(ValueError):
+                    db.publish_item(private.id, self.peer_id)
+                self.assertFalse(db.get_item(private.id).is_public)
+
+    def test_unpublish_and_quota(self) -> None:
+        """🗑️ Unpublish keeps every saver's list intact; 🎯 quota is owner-only and optional."""
+        mine = db.save_item(ExtractedItem('Lab RA role', Kind.OPPORTUNITY, Source.NTU,
+                                          deadline=FIXED_NOW + timedelta(days=9)), self.peer_id)
+        db.publish_item(mine.id, self.peer_id)
+        db.accept_public_item(self.peer_id, mine.id)       # publisher chose to keep it on their list
+        self.assertIsNone(db.get_item(mine.id).quota)
+        with self.assertRaises(PermissionError):
+            db.set_quota(mine.id, self.user_id, 3)
+        for bad in (0, -2, 1.5, '3'):
+            with self.subTest(quota=bad), self.assertRaises(ValueError):
+                db.set_quota(mine.id, self.peer_id, bad)
+        self.assertEqual(db.set_quota(mine.id, self.peer_id, 3).quota, 3)
+        self.assertEqual(db.change_log_for(mine.id)[-1].field_name, 'quota')
+        db.accept_public_item(self.user_id, mine.id)
+        db.set_original(self.user_id, mine.id, self.user_id, 99)
+        self.assertEqual(db.save_count(mine.id), 2)          # saving is never blocked
+        with self.assertRaises(PermissionError):
+            db.unpublish_item(mine.id, self.user_id)          # not the publisher
+        item, copies = db.unpublish_item(mine.id, self.peer_id)
+        self.assertFalse(item.is_public)
+        self.assertNotIn(mine.id, {i.id for i in db.public_items()})
+        self.assertIn(mine.id, {i.id for i in db.items_for_user(self.peer_id)})
+        self.assertNotIn(mine.id, {i.id for i in db.items_for_user(self.user_id)})
+        copy = db.get_item(copies[self.user_id])
+        self.assertEqual((copy.title, copy.deadline, copy.quota, copy.is_public, copy.owner_id),
+                         (item.title, item.deadline, 3, False, self.user_id))
+        self.assertIn(copy.id, {i.id for i in db.items_for_user(self.user_id)})
+        self.assertEqual(db.original_for(self.user_id, copy.id), (self.user_id, 99))
+        self.assertEqual(db.unpublish_item(mine.id, self.peer_id), (item, {}))  # repeat is harmless
+        self.assertIsNone(db.set_quota(mine.id, self.peer_id, None).quota)
+        # A publisher who never accepted their own item doesn't get it back on unpublish.
+        other = db.save_item(ExtractedItem('Pop-up talk', Kind.EVENT, Source.NTU), self.peer_id)
+        db.publish_item(other.id, self.peer_id)
+        db.unpublish_item(other.id, self.peer_id)
+        self.assertNotIn(other.id, {i.id for i in db.items_for_user(self.peer_id)})
+        self.assertNotIn(other.id, {i.id for i in db.public_items()})
+
+    def test_old_database_gets_quota_column(self) -> None:
+        """A bot.db made before items.quota existed is upgraded in place."""
+        if sqlite3.sqlite_version_info < (3, 35):
+            self.skipTest('SQLite too old for DROP COLUMN in this test')
+        with db._connect() as connection:
+            connection.execute('ALTER TABLE items DROP COLUMN quota')
+        self.assertIsNone(db.get_item(self.exchange.id).quota)    # reconnecting re-adds it
+
+    def test_promote_cohorts(self) -> None:
+        """New academic year: everyone moves up one year; Y4 stays; can target one user."""
+        db.save_user(User(111, 'Fresh Y1', Cohort.Y1, False))
+        db.save_user(User(444, 'Final Y4', Cohort.Y4, True))
+        only = db.promote_cohorts([111])
+        self.assertEqual([(user.telegram_id, user.cohort, old) for user, old in only], [(111, Cohort.Y2, Cohort.Y1)])
+        self.assertEqual(db.get_user(self.user_id).cohort, Cohort.Y2)        # untouched
+        everyone = {user.telegram_id: (old, user.cohort) for user, old in db.promote_cohorts()}
+        self.assertEqual(everyone[111], (Cohort.Y2, Cohort.Y3))
+        self.assertEqual(everyone[self.user_id], (Cohort.Y2, Cohort.Y3))
+        self.assertNotIn(444, everyone)                                       # Y4 stays Y4
+        self.assertEqual(db.get_user(444).cohort, Cohort.Y4)
+        self.assertTrue(db.get_user(444).is_senior)                           # other fields kept
 
     def test_accepts_cohort_filters_and_counts(self) -> None:
         """Repeated accepts are harmless; count displays return cohort totals."""
@@ -154,12 +271,15 @@ class DatabaseChecks(unittest.TestCase):
             self.assertIn(generic.id, [item.id for item in db.public_items(cohort)])
 
     def test_shared_updates_and_history(self) -> None:
-        """An update reaches every saver and records accurate before/after values."""
+        """Only the publisher can update a public item; the update reaches every saver."""
+        publisher = seed_module.PUBLISHER_ID
         later = self.exchange.deadline + timedelta(days=7)
+        with self.assertRaises(PermissionError):
+            db.update_item(self.exchange.id, {'deadline': (self.exchange.deadline, later)}, self.peer_id)
         updated = db.update_item(self.exchange.id, {
             'deadline': (self.exchange.deadline, later),
             'details': (self.exchange.details, 'Extended deadline'),
-        }, self.peer_id)
+        }, publisher)
         for user_id in (self.user_id, self.peer_id):
             self.assertIn(updated, db.items_for_user(user_id))
         history = db.change_log_for(updated.id)
@@ -167,14 +287,14 @@ class DatabaseChecks(unittest.TestCase):
         self.assertEqual(history[0].field_name, 'deadline')
         self.assertEqual(history[0].old_value, self.exchange.deadline.isoformat())
         self.assertEqual(history[0].new_value, later.isoformat())
-        self.assertTrue(all(entry.changed_by == self.peer_id for entry in history))
-        self.assertEqual(db.update_item(updated.id, {}, self.user_id), updated)
-        db.update_item(updated.id, {'title': (updated.title, updated.title)}, self.user_id)
+        self.assertTrue(all(entry.changed_by == publisher for entry in history))
+        self.assertEqual(db.update_item(updated.id, {}, publisher), updated)
+        db.update_item(updated.id, {'title': (updated.title, updated.title)}, publisher)
         self.assertEqual(len(db.change_log_for(updated.id)), 2)
         with self.assertRaises(ValueError):
-            db.update_item(updated.id, {'deadline': (self.exchange.deadline, None)}, self.user_id)
+            db.update_item(updated.id, {'deadline': (self.exchange.deadline, None)}, publisher)
         with self.assertRaises(ValueError):
-            db.update_item(updated.id, {'owner_id': (updated.owner_id, self.user_id)}, self.user_id)
+            db.update_item(updated.id, {'owner_id': (updated.owner_id, self.user_id)}, publisher)
 
     def test_nullable_dates_and_cohort_updates(self) -> None:
         """Unknown deadlines and changed cohort tags survive storage and history."""
@@ -218,7 +338,8 @@ class DatabaseChecks(unittest.TestCase):
                                   BEGIN SELECT RAISE(ABORT, 'Simulated history failure'); END""")
         before = _snapshot()
         with self.assertRaises(sqlite3.IntegrityError):
-            db.update_item(self.exchange.id, {'title': (self.exchange.title, 'Must roll back')}, self.user_id)
+            db.update_item(self.exchange.id, {'title': (self.exchange.title, 'Must roll back')},
+                           seed_module.PUBLISHER_ID)
         self.assertEqual(_snapshot(), before)
         self.addCleanup(_drop_test_trigger, 'test_fail_save')
         with db._connect() as connection:

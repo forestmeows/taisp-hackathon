@@ -25,6 +25,10 @@ CREATE TABLE IF NOT EXISTS items (
     link TEXT NOT NULL DEFAULT '',
     -- JSON array of cohort labels; db.py validates and converts the list.
     cohort_tags TEXT NOT NULL DEFAULT '[]',
+    -- Optional number of slots set by the publisher. Informational only: /browse shows
+    -- an "Oversubscribed" warning, but saving is never blocked. Older bot.db files get
+    -- this column added automatically by db._connect().
+    quota INTEGER CHECK (quota IS NULL OR quota >= 1),
     is_public INTEGER NOT NULL DEFAULT 0 CHECK (is_public IN (0, 1)),
     owner_id INTEGER NOT NULL REFERENCES users(telegram_id),
     created_at TEXT NOT NULL,
@@ -35,10 +39,16 @@ CREATE TABLE IF NOT EXISTS items (
 
 -- One item can have many savers. The paired key prevents duplicate saves.
 -- db.py inserts the owner's save when it creates an item.
+-- source_chat_id / source_message_id: the user's own Telegram message (forward,
+-- pasted text or screenshot) this save came from, for the "📎 Original" button.
+-- NULL when there is none (accepted from /browse, demo seed). Older bot.db files
+-- get these two columns added automatically by db._connect().
 CREATE TABLE IF NOT EXISTS user_items (
     telegram_id INTEGER NOT NULL REFERENCES users(telegram_id),
     item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
     saved_at TEXT NOT NULL,
+    source_chat_id INTEGER,
+    source_message_id INTEGER,
     PRIMARY KEY (telegram_id, item_id)
 );
 

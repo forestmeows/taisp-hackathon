@@ -52,14 +52,18 @@ def _image_mime_type(data: bytes) -> str:
 
 def extract(text: str | None = None, image_bytes: bytes | None = None) -> ExtractedItem:
     """Extract one item from announcement text, an image, or both."""
-    contents = []
-    if text and text.strip():
-        contents.append(types.Part.from_text(text=json.dumps({"announcement": text}, ensure_ascii=False)))
+    has_text = bool(text and text.strip())
+    if not has_text and image_bytes is None:
+        raise ValueError("Supply announcement text or an image to extract an item.")
+    # "today" lets Gemini (and _cutoff_day) work out a missing year, e.g. "5 November".
+    payload = {"today": f"{datetime.now(SGT):%A %d %B %Y} (Singapore time)"}
+    if has_text:
+        # With a photo, the text is the user's own caption about their screenshot.
+        payload["user_caption" if image_bytes is not None else "announcement"] = text
+    contents = [types.Part.from_text(text=json.dumps(payload, ensure_ascii=False))]
     if image_bytes is not None:
         mime_type = _image_mime_type(image_bytes)
         contents.append(types.Part.from_bytes(data=image_bytes, mime_type=mime_type))
-    if not contents:
-        raise ValueError("Supply announcement text or an image to extract an item.")
 
     return generate_json(
         contents,
@@ -74,6 +78,8 @@ def _normalise_evidence(value: str) -> str:
 
 
 def _cutoff_clock(value: str) -> str | None:
+    # A range like "2pm-4pm" or "10:00 am to 1:00 pm": the START time matters for reminders.
+    value = re.split(r"\s*(?:-|–|—|\bto\b|\buntil\b)\s*", value.strip(), maxsplit=1)[0] or value
     match = re.fullmatch(
         r"(\d{1,2})(?:[:.](\d{2})(?::(\d{2}))?)?\s*(am|pm|a\.m\.|p\.m\.)",
         value.casefold().strip(),
@@ -93,18 +99,102 @@ def _cutoff_clock(value: str) -> str | None:
     return {"midnight": "00:00:00", "noon": "12:00:00"}.get(value.casefold().strip())
 
 
-def _cutoff_day(value: str) -> CalendarDate | None:
+def _cutoff_day(value: str, today: CalendarDate | None = None,
+                hint: CalendarDate | None = None) -> CalendarDate | None:
+    """Verbatim date text -> date. `hint` is Gemini's own reading of the date, used only
+    to settle an ambiguous numeric date like 05/11/2026."""
     value = re.sub(r"\s+", " ", value.strip())
-    for pattern in ("%Y-%m-%d", "%d %B %Y", "%d %b %Y", "%B %d, %Y", "%b %d, %Y"):
+    value = re.sub(r"(\d)(st|nd|rd|th)\b", r"\1", value, flags=re.IGNORECASE)        # 5th -> 5
+    value = re.sub(r"^(mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?,? ", "", value, flags=re.IGNORECASE)  # "Thu, "
+    value = re.sub(r"\s*\([^)]*\)\s*$", "", value)                     # "5 Dec 2026 (Sat)"
+    value = re.sub(r"(\d)-([A-Za-z]{3,})-(\d)", r"\1 \2 \3", value)       # "5-Dec-2026"
+    value = re.sub(r"^(\d{1,2})\s*[-–]\s*\d{1,2}(?=\s+[A-Za-z])", r"\1", value)  # "5-7 Dec" -> first day
+    value = value.replace(",", ", ").replace(" ,", ",")
+    value = re.sub(r"\s+", " ", value)
+    today = today or datetime.now(SGT).date()
+    relative = _relative_day(value, today, hint)
+    if relative is not None:
+        return relative
+    for pattern in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%d %B %Y", "%d %b %Y", "%B %d, %Y", "%b %d, %Y",
+                    "%d %b, %Y", "%d %B, %Y", "%B %d %Y", "%b %d %Y"):
         try:
             return datetime.strptime(value, pattern).date()
         except ValueError:
             continue
-    # An unambiguous US-style portal date, e.g. 11/13/26.
-    match = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{2}|\d{4})", value)
-    if match and int(match[2]) > 12:
-        return datetime.strptime(value, "%m/%d/%y" if len(match[3]) == 2 else "%m/%d/%Y").date()
+    # No year stated ("5 November"): use this year, unless that is more than 30 days
+    # ago, in which case it must mean next year (e.g. "5 Jan" read in December).
+    for pattern in ("%d %B", "%d %b", "%B %d", "%b %d"):
+        try:
+            parsed = datetime.strptime(f"{value} 2000", f"{pattern} %Y")  # 2000 allows 29 Feb
+        except ValueError:
+            continue
+        for year in (today.year, today.year + 1):
+            try:
+                candidate = parsed.date().replace(year=year)
+            except ValueError:          # 29 Feb in a non-leap year
+                continue
+            if candidate >= today - timedelta(days=30):
+                return candidate
+        return None
+    # Numeric dates: 30/11/2026, 30-11-26, 30.11.2026 (Singapore day-first) or a
+    # US-style portal date such as 11/13/26. If both readings are valid (05/11/2026),
+    # trust Gemini's reading of the context (hint), otherwise day-first.
+    match = re.fullmatch(r"(\d{1,2})[/.-](\d{1,2})[/.-](\d{2}|\d{4})", value)
+    if match:
+        first, second, year = int(match[1]), int(match[2]), int(match[3])
+        year += 2000 if year < 100 else 0
+        options = []
+        for day, month in ((first, second), (second, first)):    # day-first, then US
+            try:
+                options.append(CalendarDate(year, month, day))
+            except ValueError:
+                continue
+        if not options:
+            return None
+        if hint in options:
+            return hint
+        return options[0]
+    # Numeric without a year: "5/12" (day-first; Gemini's hint settles 5/12 vs 12/5).
+    match = re.fullmatch(r"(\d{1,2})[/.](\d{1,2})", value)
+    if match:
+        first, second = int(match[1]), int(match[2])
+        options = []
+        for day, month in ((first, second), (second, first)):
+            for year in (today.year, today.year + 1):
+                try:
+                    candidate = CalendarDate(year, month, day)
+                except ValueError:
+                    continue
+                if candidate >= today - timedelta(days=30):
+                    options.append(candidate)
+                    break
+        if hint in options:
+            return hint
+        return options[0] if options else None
     return None
+
+
+WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+def _relative_day(value: str, today: CalendarDate, hint: CalendarDate | None) -> CalendarDate | None:
+    """'today', 'tonight', 'tomorrow', 'Friday', 'this Friday', 'next Friday' (Singapore time)."""
+    text = value.strip().lower().rstrip(".")
+    if text in ("today", "tonight", "later today", "this evening"):
+        return today
+    if text in ("tomorrow", "tmr", "tmrw"):
+        return today + timedelta(days=1)
+    match = re.fullmatch(r"(this |next |coming |this coming )?(mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)[a-z]*", text)
+    if not match:
+        return None
+    weekday = next(i for i, name in enumerate(WEEKDAYS) if name.startswith(match[2][:3]))
+    upcoming = today + timedelta(days=(weekday - today.weekday()) % 7)       # today counts
+    # "next Friday" is ambiguous (this coming one, or the one after): Gemini's hint decides,
+    # otherwise the one in NEXT week.
+    if (match[1] or "").strip() == "next":
+        options = [upcoming + timedelta(days=7), upcoming] if upcoming != today else [upcoming + timedelta(days=7)]
+        return hint if hint in options else options[0]
+    return upcoming
 
 
 def _parse_item(data: dict, text: str | None, has_image: bool) -> ExtractedItem:
@@ -172,19 +262,98 @@ def _parse_item(data: dict, text: str | None, has_image: bool) -> ExtractedItem:
                     r"\b(event|workshop|session|talk)\s*(?::|starts|begins|takes place|time|date)|[;!?]",
                     between,
                 ))
-                and _cutoff_day(date) == parsed.date()
+                and _cutoff_day(date, hint=parsed.date()) == parsed.date()
                 and _cutoff_clock(time) == parsed.strftime("%H:%M:%S")
             ):
                 data["deadline"] = parsed.astimezone(SGT)
+        if data["deadline"] is None:
+            data["deadline"], assumed_time = _date_only_deadline(
+                data["kind"], date, time, evidence, grounded, bool(cutoff), _gemini_day(deadline),
+            )
+            if data["deadline"] is not None and assumed_time:
+                note = "Time not stated - reminder set for the end of that day."
+                data["details"] = f"{data['details']} {note}".strip()
         if data["deadline"] is None and (date or time or excerpt or deadline is not None):
             confidence = min(confidence, CONFIDENCE_THRESHOLD - 0.01)
             if grounded and cutoff and evidence not in _normalise_evidence(data["details"]):
                 data["details"] = f"{data['details']} Stated cutoff: {excerpt.strip()}".strip()
         data["confidence"] = float(confidence)
+        _polish_title(data, text)
         return ExtractedItem(**data)
     except (ValueError, TypeError, OverflowError):
         raise GeminiError("Gemini returned an invalid extraction. Please try again.",
                           category="invalid_response", stage="extraction_fields") from None
+
+
+# Switching from a cutoff clause to an event schedule: a clock after this belongs to the event.
+SCHEDULE_SWITCH = r"\b(event|workshop|session|talk)\s*(?::|starts|begins|takes place|time|date)|[;!?]"
+MODULE_CODE = re.compile(r"\b([A-Z]{2,3}\d{4}[A-Z]?)\b")
+WEIGHTAGE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d+)?)\s?%")
+
+
+def _gemini_day(deadline: object) -> CalendarDate | None:
+    """The calendar date in Gemini's ISO deadline, if it sent a valid one (used as a hint)."""
+    try:
+        return datetime.fromisoformat(deadline).date() if isinstance(deadline, str) else None
+    except ValueError:
+        return None
+
+
+def _date_only_deadline(
+    kind: Kind, date: str, time: str, evidence: str, grounded: bool, has_cutoff_label: bool,
+    hint: CalendarDate | None = None,
+) -> tuple[datetime | None, bool]:
+    """Fallback when the strict check above found no full date + time.
+
+    Accepts a verbatim date even without a time or year, so "Exam on 5 November"
+    still becomes a deadline. EXAM and EVENT dates count on their own; other kinds
+    still need a cutoff label ("due", "deadline", "register by"...).
+    Returns (deadline, time_was_assumed). A missing time becomes 23:59 that day.
+    """
+    if not (grounded and date.strip()):
+        return None, False
+    if kind not in (Kind.EXAM, Kind.EVENT) and not has_cutoff_label:
+        return None, False
+    date_text = _normalise_evidence(date)
+    date_start = evidence.find(date_text)
+    day = _cutoff_day(date, hint=hint)
+    if date_start < 0 or day is None:
+        return None, False
+
+    clock = None
+    if time.strip():
+        found = re.search(r"(?<![\w:])" + re.escape(_normalise_evidence(time)) + r"(?![\w:])", evidence)
+        if found:
+            if found.start() >= date_start:
+                between = evidence[date_start + len(date_text):found.start()]
+            else:
+                between = evidence[found.end():date_start]
+            # Don't borrow an event's start time for a registration cutoff.
+            if kind is Kind.EXAM or not re.search(SCHEDULE_SWITCH, between):
+                clock = _cutoff_clock(time)
+    if clock is None:
+        return datetime(day.year, day.month, day.day, 23, 59, tzinfo=SGT), True
+    hour, minute, second = (int(part) for part in clock.split(":"))
+    return datetime(day.year, day.month, day.day, hour, minute, second, tzinfo=SGT), False
+
+
+def _polish_title(data: dict, text: str | None) -> None:
+    """Coursework/exams: make sure the title has the module code and weightage,
+    e.g. "Quiz for Part III" + caption "SC1303 ... worth 15%" -> "SC1303 Quiz for Part III (15%)"."""
+    if data["kind"] not in (Kind.ASSIGNMENT, Kind.EXAM):
+        return
+    places = [data["title"], data["org_or_module"], text or "", data["details"]]
+    code = next((m.group(1) for place in places if (m := MODULE_CODE.search(place.upper()))), None)
+    if code and code not in data["title"].upper():
+        data["title"] = f"{code} {data['title']}"
+    if code and not data["org_or_module"]:
+        data["org_or_module"] = code
+    weight = next((m.group(1) for place in (text or "", data["details"], data["title"])
+                   if (m := WEIGHTAGE.search(place))), None)
+    if weight and "%" not in data["title"]:
+        data["title"] = f"{data['title']} ({weight}%)"
+    if weight and f"{weight}%" not in data["details"]:
+        data["details"] = f"{data['details']} Weightage: {weight}%.".strip()
 
 
 def fake_extract(text: str | None = None, image_bytes: bytes | None = None) -> ExtractedItem:

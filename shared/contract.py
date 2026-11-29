@@ -100,6 +100,7 @@ class Item:
     owner_id: int                # telegram_id of whoever added/published it
     created_at: datetime
     updated_at: datetime
+    quota: int | None = None     # optional number of slots (informational; saving is never blocked)
 
 
 @dataclass
@@ -204,7 +205,8 @@ def public_items(cohort: Cohort | None = None) -> list[Item]:
 
 def update_item(item_id: int, changes: dict[str, tuple[object, object]], changed_by: int) -> Item:
     """[data/db.py] Apply changes from a MatchResult, write one ChangeLogEntry per field,
-    and return the updated item."""
+    and return the updated item. Only the item's owner (= publisher, for public items)
+    may update it; anyone else gets PermissionError."""
     ...
 
 
@@ -215,6 +217,46 @@ def change_log_for(item_id: int) -> list[ChangeLogEntry]:
 
 def accept_public_item(telegram_id: int, item_id: int) -> Item:
     """[data/db.py] Add a public item to this user's own list."""
+    ...
+
+
+def set_original(telegram_id: int, item_id: int, chat_id: int | None, message_id: int | None) -> None:
+    """[data/db.py] Remember (None = forget) the user's own Telegram message this save came from."""
+    ...
+
+
+def original_for(telegram_id: int, item_id: int) -> tuple[int, int] | None:
+    """[data/db.py] (chat_id, message_id) of the user's original message for this item, or None."""
+    ...
+
+
+def originals_for(telegram_id: int) -> dict[int, tuple[int, int]]:
+    """[data/db.py] {item_id: (chat_id, message_id)} for the user's items that have an original."""
+    ...
+
+
+def publish_item(item_id: int, telegram_id: int) -> Item:
+    """[data/db.py] Share the user's own private OPPORTUNITY/EVENT (not PERSONAL) to /browse.
+    Sets is_public; owner_id stays the publisher, and it leaves the publisher's own list
+    (they ✅ Accept it like anyone else). Raises PermissionError/ValueError otherwise."""
+    ...
+
+
+def unpublish_item(item_id: int, telegram_id: int) -> tuple[Item, dict[int, int]]:
+    """[data/db.py] Publisher takes their item out of /browse (is_public = 0); it stays on
+    their /mylist. Other savers each get a private copy: returns (item, {saver_id: copy_id})."""
+    ...
+
+
+def set_quota(item_id: int, telegram_id: int, quota: int | None) -> Item:
+    """[data/db.py] Publisher sets/clears the number of slots. Informational only:
+    saving is never blocked."""
+    ...
+
+
+def promote_cohorts(telegram_ids: list[int] | None = None) -> list[tuple[User, Cohort]]:
+    """[data/db.py] New academic year: Y1→Y2→Y3→Y4 (Y4 stays). None = everyone.
+    Returns [(updated_user, old_cohort)] for those promoted."""
     ...
 
 
