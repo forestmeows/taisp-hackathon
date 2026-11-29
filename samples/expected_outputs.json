@@ -84,6 +84,26 @@
         "Keep submitted photos and candidate information private."
       ]
     },
+    "03b_nhcc_elections_extended.png": {
+      "expected": {
+        "title": "NHC Club Main Committee Election Nominations",
+        "kind": "OPPORTUNITY",
+        "source": "NHC",
+        "deadline": "2026-08-27T23:59:00+08:00",
+        "details": "The nomination period has been extended after applicants reported submission problems with the Union Elections Committee portal.",
+        "action_needed": "Watch for an email confirming that the submission issue is resolved.",
+        "org_or_module": "NTU Honours College Club Elections Committee",
+        "link": "",
+        "cohort_tags": [],
+        "confidence": 0.95
+      },
+      "flags": [
+        "The nomination cutoff is 27 August 2026 at 23:59 SGT. The email sent timestamp is separate.",
+        "No submission URL or study-year eligibility is shown.",
+        "The screenshot omits the original nomination requirements and campaign, rally and voting schedule. Preserve still-relevant information when applying the update.",
+        "The internal email screenshot shows sender and timestamp metadata. Review before external submission."
+      ]
+    },
     "04_mh1812_ca1.txt.png": {
       "expected": {
         "title": "MH1812 CA1",
@@ -179,11 +199,12 @@
     },
     {
       "original": "03a_nhcc_elections_original.txt",
-      "revised": null,
-      "status": "revised input missing from local samples directory",
+      "revised": "03b_nhcc_elections_extended.png",
       "expected_is_same": true,
       "assertions": [
-        "Expect the same opportunity across the two formats and wordings as specified. Review the revised file before asserting exact changed fields."
+        "Match the same opportunity across the two formats and preserve the existing ID.",
+        "Detect the new 27 August 2026 23:59 SGT cutoff. The original cutoff time is unstated.",
+        "Review whether the applied changes preserve the original nomination requirements and campaign, rally and voting information."
       ]
     }
   ]

@@ -6,10 +6,14 @@ from datetime import datetime
 from pathlib import Path
 from pprint import pprint
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from ai.extract import extract
-from ai.match import find_match
-from shared.contract import Cohort, Item, Kind, Source
+from ai.extract import extract, fake_extract
+from ai.gemini import GeminiError
+from ai.match import fake_find_match, find_match
+from google.genai.errors import APIError
+from shared.contract import Cohort, ExtractedItem, Item, Kind, Source
 
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif"}
@@ -19,7 +23,7 @@ def _self_test() -> None:
     if not __debug__:
         raise SystemExit("Run --self-test without Python's -O option so assertions are enabled.")
 
-    original = extract(text="demo: berkeley exchange original")
+    original = fake_extract(text="demo: berkeley exchange original")
     fields = asdict(original)
     fields.pop("confidence")
     # Add the database metadata to build a stored item entirely in memory.
@@ -30,20 +34,20 @@ def _self_test() -> None:
     )
 
     def high_confidence() -> None:
-        item = extract(text="demo: taisp year 2 masterclass")
+        item = fake_extract(text="demo: taisp year 2 masterclass")
         assert item.confidence == 0.95, "Expected confidence 0.95"
         assert item.source is Source.TAISP and item.kind is Kind.EVENT, "Wrong source or kind"
         assert item.cohort_tags == [Cohort.Y2], "Expected Y2 cohort"
 
     def low_confidence() -> None:
-        item = extract(text="demo: cropped nhc announcement")
+        item = fake_extract(text="demo: cropped nhc announcement")
         assert item.confidence == 0.45, "Expected confidence 0.45"
         assert item.deadline is None, "Expected an unknown deadline"
         assert item.source is Source.NHC, "Expected NHC source"
 
     def updated_deadline() -> None:
-        revised = extract(text="demo: berkeley exchange revised")
-        result = find_match(revised, [stored])
+        revised = fake_extract(text="demo: berkeley exchange revised")
+        result = fake_find_match(revised, [stored])
         assert result.is_same and result.existing_item_id == stored.id, "Expected the stored match"
         assert result.changes == {
             "deadline": (
@@ -53,19 +57,175 @@ def _self_test() -> None:
         }, "Expected only the December 5 to December 12 deadline change"
 
     def identical_repost() -> None:
-        result = find_match(original, [stored])
+        result = fake_find_match(original, [stored])
         assert result.is_same and result.existing_item_id == stored.id, "Expected the stored match"
         assert result.changes == {}, "Expected no changes"
 
     def unrelated_item() -> None:
-        result = find_match(replace(original, title="Tokyo Exchange"), [stored])
+        result = fake_find_match(replace(original, title="Tokyo Exchange"), [stored])
         assert not result.is_same and result.existing_item_id is None, "Expected no match"
         assert result.changes == {}, "Expected no changes"
 
     def empty_candidates() -> None:
-        result = find_match(original, [])
+        result = fake_find_match(original, [])
         assert not result.is_same and result.existing_item_id is None, "Expected no match"
         assert result.changes == {}, "Expected no changes"
+
+    def ambiguous_candidates() -> None:
+        duplicate = replace(stored, id=43)
+        with patch("ai.match._judge", return_value={"candidate_id": None, "reason": "Ambiguous."}):
+            assert not find_match(original, [stored, duplicate]).is_same
+        with patch("ai.match._judge", return_value={"candidate_id": stored.id, "reason": "Match."}):
+            assert not find_match(original, [stored, duplicate]).is_same
+
+    def missing_fields() -> None:
+        existing = replace(stored, details="Bring a portfolio.", link="https://example.com/apply")
+        revised = replace(original, deadline=None, action_needed="", cohort_tags=[])
+        with patch("ai.match._judge", return_value={"candidate_id": stored.id, "reason": "Same exchange."}):
+            result = find_match(revised, [existing])
+            assert result.is_same and result.changes == {}, "Missing values must preserve existing fields"
+            scoped = replace(revised, details="Sign-ups extended for Group Leaders only.",
+                             deadline=datetime.fromisoformat("2026-12-12T17:00:00+08:00"))
+            diff = find_match(scoped, [existing]).changes
+            applied = replace(existing, **{field: new for field, (_, new) in diff.items()})
+            assert applied.deadline == existing.deadline
+            assert existing.details in applied.details and scoped.details in applied.details
+
+    def invalid_candidate_ids() -> None:
+        outside = replace(stored, id=43, kind=Kind.EXAM)
+        for invalid_id in (43, 999, "42", True):
+            with patch("ai.match._judge", return_value={"candidate_id": invalid_id, "reason": "Match."}) as judge:
+                result = find_match(original, [outside, stored])
+                assert judge.call_args.args[1] == [stored], "Only plausible candidates should be judged"
+                assert not result.is_same and result.existing_item_id is None and result.changes == {}
+        with patch("ai.match._judge") as judge:
+            assert not find_match(original, [outside]).is_same
+            judge.assert_not_called()
+
+    def cached_nhcc_pair() -> None:
+        # Identity and content fields from the second evaluation.
+        old = replace(
+            stored, title="NTU Honours College Club Main Committee Nominations", source=Source.NHC,
+            org_or_module="NTU Honours College (NHC) Club Main Committee", cohort_tags=[], deadline=None,
+            details=("Nominations are officially open for the inaugural NTU Honours College (NHC) Club Main Committee. "
+                     "Available positions include the Top 4 Executive Roles, Sub-Club Representatives, and Directors "
+                     "& Representatives. Candidates must submit their nomination via the website provided by Student "
+                     "Union Elections, along with a professional photograph and a short introductory write-up. The "
+                     "online rally will take place via Zoom from 31 August to 3 September 2026, and the voting period "
+                     "is on 4 September 2026. Stated cutoff: Nomination Deadline: 26 August 2026"),
+            action_needed=("Submit your nomination via the website provided by Student Union Elections "
+                           "and prepare your campaigning materials."),
+        )
+        revised = ExtractedItem(
+            title="NHCC Elections Nomination Extension", kind=Kind.OPPORTUNITY, source=Source.NHC,
+            org_or_module="NHC", deadline=datetime.fromisoformat("2026-08-27T23:59:00+08:00"),
+            details=("The nomination period for the NTU Honours College Club (NHCC) elections has been extended "
+                     "to 27 August 2026, 2359H due to submission issues on the portal. Affected students should "
+                     "look out for an email once the issue is resolved."),
+            action_needed="Submit nomination for NHCC elections via the portal once the issue is resolved.",
+            confidence=0.95,
+        )
+        other = replace(old, id=43, title="NHC Club Main Committee Nominations 2027",
+                        deadline=datetime.fromisoformat("2027-08-26T23:59:00+08:00"),
+                        details="The 2027 election edition.")
+        with patch("ai.match._judge", return_value={"candidate_id": old.id, "reason": "Same edition."}) as judge:
+            result = find_match(revised, [old, other])
+            assert {item.id for item in judge.call_args.args[1]} == {old.id, other.id}
+        assert result.existing_item_id == old.id
+        applied = replace(old, **{field: new for field, (_, new) in result.changes.items()})
+        assert (applied.title, applied.org_or_module) == (old.title, old.org_or_module)
+        assert old.action_needed in applied.action_needed and revised.action_needed in applied.action_needed
+        assert applied.deadline == revised.deadline
+        assert old.details in applied.details and revised.details in applied.details
+        assert "previous cutoff superseded" in applied.details
+        with patch("ai.match._judge", return_value={"candidate_id": None, "reason": "Different edition."}) as judge:
+            assert not find_match(revised, [other]).is_same
+            judge.assert_called_once()
+
+    def additive_ccds_update() -> None:
+        old = replace(
+            stored, title="CCDS Top Subcommittee Recruitment", source=Source.NTU, org_or_module="CCDS",
+            deadline=None, details="Tech roles include Front-end and Back-end. Job description: https://example.com/roles.",
+            action_needed="Sign up via the form by the cutoff.", link="https://example.com/apply",
+        )
+        revised = ExtractedItem(
+            title="TOP'27 Committee Sign-ups", kind=Kind.OPPORTUNITY, source=Source.NTU, org_or_module="CCDS",
+            deadline=None, details="Sign-up deadline is 6 Nov at 2359 HRS. GL interviews are during the December holidays.",
+            action_needed="Sign up for TOP'27 roles via the provided link.", link=old.link,
+        )
+        with patch("ai.match._judge", return_value={"candidate_id": old.id, "reason": "Same recruitment."}):
+            diff = find_match(revised, [old]).changes
+            applied = replace(old, **{field: value for field, (_, value) in diff.items()})
+            assert applied.deadline is None and applied.link == old.link
+            assert applied.title == old.title and applied.org_or_module == old.org_or_module
+            assert old.details in applied.details and revised.details in applied.details
+            assert old.action_needed in applied.action_needed and revised.action_needed in applied.action_needed
+            assert find_match(revised, [applied]).changes == {}
+            assert find_match(ExtractedItem(
+                title=old.title, kind=old.kind, source=old.source, org_or_module=old.org_or_module,
+                details=old.details, action_needed=old.action_needed, link=old.link,
+            ), [applied]).changes == {}
+
+    def shortlist_limit() -> None:
+        pool = [replace(stored, id=index, title=f"Exchange options {index}") for index in range(1, 13)]
+        with patch("ai.match._judge", return_value={"candidate_id": None, "reason": "Different opportunity."}) as judge:
+            assert not find_match(original, [*pool, stored]).is_same
+            ranked = judge.call_args.args[1]
+            assert len(ranked) == 8 and ranked[0].id == stored.id
+
+    def deadline_and_source_evidence() -> None:
+        def simulate(text: str, **overrides) -> ExtractedItem:
+            response = dict(
+                title="IAS@NTU Workshop", kind="EVENT", source="TAISP", org_or_module="IAS at NTU",
+                details="", action_needed="", link="", cohort_tags=[], confidence=0.95,
+                deadline="2026-08-27T23:59:59+08:00", cutoff_date="27 August 2026",
+                cutoff_time="", cutoff_excerpt=text, source_evidence="IAS at NTU",
+            ) | overrides
+            with patch("ai.extract.generate_json", side_effect=lambda *args, validate: validate(response)):
+                return extract(text)
+
+        partial = "Registration deadline: 27 August 2026."
+        result = simulate(partial)
+        assert result.deadline is None and result.confidence < 0.7 and partial in result.details
+        assert result.source is Source.NTU
+        unsupported = simulate(partial, cutoff_time="23:59:59",
+                               cutoff_excerpt="Registration deadline: 27 August 2026 at 23:59:59.")
+        assert unsupported.deadline is None and "23:59:59" not in unsupported.details
+        explicit = simulate("Registration deadline: 27 August 2026, 2359H.",
+                            cutoff_time="2359H", deadline="2026-08-27T23:59:00+08:00")
+        assert explicit.deadline.isoformat() == "2026-08-27T23:59:00+08:00"
+        schedule = simulate("Workshop starts 27 August 2026 at 5 pm.",
+                            cutoff_time="5 pm", deadline="2026-08-27T17:00:00+08:00")
+        assert schedule.deadline is None
+        mixed = simulate("Registration deadline: 27 August 2026. Workshop starts at 5 pm.",
+                         cutoff_time="5 pm", deadline="2026-08-27T17:00:00+08:00")
+        assert mixed.deadline is None
+        extension = simulate("We are extending the nomination period to 27 August 2026, 2359H.",
+                             cutoff_time="2359H", deadline="2026-08-27T23:59:00+08:00")
+        assert extension.deadline.isoformat() == "2026-08-27T23:59:00+08:00"
+
+    def safe_diagnostics() -> None:
+        private = "private provider message"
+        throttled = APIError(429, {"error": {"message": private}})
+        with (
+            patch("ai.gemini.dotenv_values", return_value={"GEMINI_API_KEY": "fake-key"}),
+            patch("ai.gemini.sleep"),
+            patch("ai.gemini.genai.Client") as client,
+        ):
+            client.return_value.__enter__.return_value.models.generate_content.side_effect = [
+                throttled, SimpleNamespace(text=private),
+            ]
+            try:
+                extract("private announcement")
+            except GeminiError as error:
+                assert error.diagnostic == {
+                    "category": "invalid_response", "stage": "json_decode",
+                    "attempts": [{"model": "gemini-3.8-flash", "http_status": 429},
+                                 {"model": "gemini-3.5-flash-lite"}],
+                }
+                assert "private" not in str(error) and "fake-key" not in repr(error.diagnostic)
+            else:
+                raise AssertionError("Malformed fallback response was accepted")
 
     cases = (
         ("High-confidence extraction", high_confidence),
@@ -74,6 +234,14 @@ def _self_test() -> None:
         ("Identical repost", identical_repost),
         ("Unrelated item", unrelated_item),
         ("Empty candidate list", empty_candidates),
+        ("Ambiguous candidates", ambiguous_candidates),
+        ("Missing fields and role-specific deadlines", missing_fields),
+        ("Invalid candidate IDs and shortlist filtering", invalid_candidate_ids),
+        ("Cached NHCC pair, different edition, and applied extension", cached_nhcc_pair),
+        ("CCDS preservation and repeated updates", additive_ccds_update),
+        ("Ranked shortlist limit", shortlist_limit),
+        ("Deadline and source evidence", deadline_and_source_evidence),
+        ("Safe Gemini diagnostics", safe_diagnostics),
     )
     failures = 0
     for label, check in cases:
@@ -110,7 +278,7 @@ def main() -> None:
             item = extract(image_bytes=path.read_bytes())
         else:
             raise ValueError(f"Unsupported file type: {suffix or '(no extension)'}")
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RuntimeError) as error:
         print(f"Error: {error}", file=sys.stderr)
         raise SystemExit(1) from None
 
