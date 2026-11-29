@@ -80,6 +80,7 @@ def _normalise_evidence(value: str) -> str:
 def _cutoff_clock(value: str) -> str | None:
     # A range like "2pm-4pm" or "10:00 am to 1:00 pm": the START time matters for reminders.
     value = re.split(r"\s*(?:-|–|—|\bto\b|\buntil\b)\s*", value.strip(), maxsplit=1)[0] or value
+    value = re.sub(r"\s*(?:sgt|singapore time)$", "", value, flags=re.IGNORECASE)
     match = re.fullmatch(
         r"(\d{1,2})(?:[:.](\d{2})(?::(\d{2}))?)?\s*(am|pm|a\.m\.|p\.m\.)",
         value.casefold().strip(),
@@ -231,51 +232,26 @@ def _parse_item(data: dict, text: str | None, has_image: bool) -> ExtractedItem:
                 ) else Source.PERSONAL
                 confidence = min(confidence, CONFIDENCE_THRESHOLD - 0.01)
         deadline = data["deadline"]
-        evidence = _normalise_evidence(excerpt)
-        grounded = bool(evidence) and (has_image or evidence in _normalise_evidence(text or ""))
-        cutoff = re.search(
-            r"\b(deadline|due|closes?|closing|cutoff|cut-off)\b|"
-            r"\bextend\w*\b[^.!?]{0,80}\b(?:nomination|registration|application|submission) period\b|"
-            r"\b(?:register|apply|reply|submit|sign[ -]up|nominate)\b[^.!?]{0,140}\bby\b",
-            evidence,
-        )
-        if data["kind"] is Kind.EXAM:
-            cutoff = grounded
-        data["deadline"] = None
+        parsed = None
         if deadline is not None:
             if not isinstance(deadline, str) or not re.fullmatch(
                 r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})", deadline,
             ):
                 raise ValueError
             parsed = datetime.fromisoformat(deadline)
-            clock_evidence = re.search(
-                r"(?<![\w:])" + re.escape(_normalise_evidence(time)) + r"(?![\w:])", evidence,
-            ) if time.strip() else None
-            date_start = evidence.find(_normalise_evidence(date))
-            # A cutoff date in one clause cannot borrow a clock from the event schedule.
-            between = evidence[date_start + len(_normalise_evidence(date)):clock_evidence.start()] if clock_evidence else ""
-            if (
-                grounded and cutoff and date.strip() and time.strip()
-                and date_start >= 0
-                and clock_evidence
-                and (data["kind"] is Kind.EXAM or not re.search(
-                    r"\b(event|workshop|session|talk)\s*(?::|starts|begins|takes place|time|date)|[;!?]",
-                    between,
-                ))
-                and _cutoff_day(date, hint=parsed.date()) == parsed.date()
-                and _cutoff_clock(time) == parsed.strftime("%H:%M:%S")
-            ):
-                data["deadline"] = parsed.astimezone(SGT)
-        if data["deadline"] is None:
-            data["deadline"], assumed_time = _date_only_deadline(
-                data["kind"], date, time, evidence, grounded, bool(cutoff), _gemini_day(deadline),
-            )
-            if data["deadline"] is not None and assumed_time:
-                note = "Time not stated - reminder set for the end of that day."
-                data["details"] = f"{data['details']} {note}".strip()
+        evidence = _deadline_evidence(excerpt)
+        source = _deadline_evidence(text or "")
+        data["deadline"], assumed_time = _date_only_deadline(
+            data["kind"], date, time, evidence, source, has_image, parsed,
+        )
+        if assumed_time:
+            note = "Time not stated - reminder set for the end of that day."
+            data["details"] = f"{data['details']} {note}".strip()
         if data["deadline"] is None and (date or time or excerpt or deadline is not None):
             confidence = min(confidence, CONFIDENCE_THRESHOLD - 0.01)
-            if grounded and cutoff and evidence not in _normalise_evidence(data["details"]):
+            if evidence and (has_image or evidence in source) and CUTOFF_LABEL.search(evidence) and (
+                evidence not in _deadline_evidence(data["details"])
+            ):
                 data["details"] = f"{data['details']} Stated cutoff: {excerpt.strip()}".strip()
         data["confidence"] = float(confidence)
         _polish_title(data, text)
@@ -286,55 +262,118 @@ def _parse_item(data: dict, text: str | None, has_image: bool) -> ExtractedItem:
 
 
 # Switching from a cutoff clause to an event schedule: a clock after this belongs to the event.
-SCHEDULE_SWITCH = r"\b(event|workshop|session|talk)\s*(?::|starts|begins|takes place|time|date)|[;!?]"
+SCHEDULE_SWITCH = (
+    r"\b(event|workshop|session|talk)\s*(?::|starts|begins|takes place|time|date|is on)"
+    r"|\b(?:reporting time|doors open)\b|[;!?]"
+)
+CUTOFF_LABEL = re.compile(
+    r"\b(deadline|due|closes?|closing|cutoff|cut-off)\b|"
+    r"\bextend\w*\b[^.!?]{0,80}\b(?:nomination|registration|application|submission) period\b|"
+    r"\b(?:register|apply|reply|submit|sign[ -]up|nominate)\b[^.!?]{0,140}\bby\b",
+)
+CLOCK_TOKEN = re.compile(
+    r"(?<![\w:])(?:\d{1,2}(?:[:.]\d{2}(?::\d{2})?)?\s*[ap]m|"
+    r"\d{1,2}:\d{2}(?::\d{2})?(?:\s*h(?:rs)?)?|"
+    r"\d{4}\s*h(?:rs)?|midnight|noon)(?![\w:])"
+    r"(?:\s*(?:sgt|singapore time)\b)?",
+)
 MODULE_CODE = re.compile(r"\b([A-Z]{2,3}\d{4}[A-Z]?)\b")
 WEIGHTAGE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d+)?)\s?%")
 
 
-def _gemini_day(deadline: object) -> CalendarDate | None:
-    """The calendar date in Gemini's ISO deadline, if it sent a valid one (used as a hint)."""
-    try:
-        return datetime.fromisoformat(deadline).date() if isinstance(deadline, str) else None
-    except ValueError:
-        return None
+def _deadline_evidence(value: str) -> str:
+    value = _normalise_evidence(value)
+    for short, full in zip(
+        "jan feb mar apr may jun jul aug sep oct nov dec".split(),
+        "january february march april may june july august september october november december".split(),
+    ):
+        value = re.sub(rf"\b{short}\b\.?(?=\s+\d|\s|$)", full, value)
+    return re.sub(r"(?<=\d)\s*([ap])(?:m|\.m\.)(?!\w)", r" \1m", value)
 
 
 def _date_only_deadline(
-    kind: Kind, date: str, time: str, evidence: str, grounded: bool, has_cutoff_label: bool,
-    hint: CalendarDate | None = None,
+    kind: Kind, date: str, time: str, evidence: str, source: str, has_image: bool,
+    parsed: datetime | None,
 ) -> tuple[datetime | None, bool]:
-    """Fallback when the strict check above found no full date + time.
-
-    Accepts a verbatim date even without a time or year, so "Exam on 5 November"
-    still becomes a deadline. EXAM and EVENT dates count on their own; other kinds
-    still need a cutoff label ("due", "deadline", "register by"...).
-    Returns (deadline, time_was_assumed). A missing time becomes 23:59 that day.
-    """
-    if not (grounded and date.strip()):
+    """Resolve a grounded cutoff and assume 23:59 only when its clock is absent."""
+    date_text = _deadline_evidence(date)
+    day = _cutoff_day(date, hint=parsed.date() if parsed else None) if date_text else None
+    if not day:
         return None, False
-    if kind not in (Kind.EXAM, Kind.EVENT) and not has_cutoff_label:
+    clauses = re.split(r"(?<=[.!?])\s+|;\s*", source)
+    cutoffs = [clause for clause in clauses if CUTOFF_LABEL.search(clause)]
+    candidates = [clause for clause in cutoffs if re.search(
+        rf"(?<!\w){re.escape(date_text)}(?!\w)", clause,
+    )]
+    if len(candidates) > 1:
         return None, False
-    date_text = _normalise_evidence(date)
-    date_start = evidence.find(date_text)
-    day = _cutoff_day(date, hint=hint)
-    if date_start < 0 or day is None:
+    if candidates:
+        clause = candidates[0]
+    elif evidence and (has_image or evidence in source) and (
+        CUTOFF_LABEL.search(evidence) or kind in (Kind.EXAM, Kind.EVENT) and not cutoffs
+    ):
+        clause = evidence
+    else:
         return None, False
-
-    clock = None
-    if time.strip():
-        found = re.search(r"(?<![\w:])" + re.escape(_normalise_evidence(time)) + r"(?![\w:])", evidence)
-        if found:
-            if found.start() >= date_start:
-                between = evidence[date_start + len(date_text):found.start()]
-            else:
-                between = evidence[found.end():date_start]
-            # Don't borrow an event's start time for a registration cutoff.
-            if kind is Kind.EXAM or not re.search(SCHEDULE_SWITCH, between):
-                clock = _cutoff_clock(time)
-    if clock is None:
+    date_match = re.search(rf"(?<!\w){re.escape(date_text)}(?!\w)", clause)
+    if not date_match:
+        return None, False
+    label = CUTOFF_LABEL.search(clause)
+    if label and kind is not Kind.EXAM:
+        schedule = re.search(SCHEDULE_SWITCH, clause[:date_match.start()])
+        if schedule and (schedule.start() >= label.end() or label.start() > date_match.end()):
+            # This date belongs to a schedule elsewhere in the same sentence.
+            return None, False
+    after_date = clause[date_match.end():]
+    # Keep an explicit source year even if Gemini quoted only the day and month.
+    year = re.match(r"(?:\s+|[/.-])(\d{4})\b(?!\s*h\b)", after_date)
+    if year and not re.search(r"\b\d{4}\b", date_text):
+        source_day = _cutoff_day(clause[date_match.start():date_match.end() + year.end()])
+        if source_day is None:
+            return None, False
+        day = source_day
+        after_date = after_date[year.end():]
+    cutoff_tail = re.split(SCHEDULE_SWITCH, after_date, maxsplit=1)[0] if kind is not Kind.EXAM else after_date
+    # Check after the date first, then allow "5pm on 2 December" in the same clause.
+    clocks = list(CLOCK_TOKEN.finditer(cutoff_tail))
+    before_date = clause[:date_match.start()]
+    if not clocks:
+        clocks = [match for match in CLOCK_TOKEN.finditer(before_date)
+                  if re.fullmatch(r"[\s,]*(?:on\s+)?", before_date[match.end():])]
+    if not clocks:
+        claimed = _cutoff_clock(time)
+        event_time = claimed is not None and any(
+            re.search(SCHEDULE_SWITCH, other) and any(_cutoff_clock(m[0]) == claimed for m in CLOCK_TOKEN.finditer(other))
+            for other in clauses if other != clause
+        )
+        if re.search(
+            r"\b(?:at|around)\s+(?:\d|one\b|two\b|three\b|four\b|five\b|six\b|"
+            r"seven\b|eight\b|nine\b|ten\b|eleven\b|twelve\b)", cutoff_tail,
+        ) or (time.strip() and not event_time):
+            return None, False
         return datetime(day.year, day.month, day.day, 23, 59, tzinfo=SGT), True
-    hour, minute, second = (int(part) for part in clock.split(":"))
-    return datetime(day.year, day.month, day.day, hour, minute, second, tzinfo=SGT), False
+    if len(clocks) > 1 and not (
+        kind is Kind.EXAM or kind is Kind.EVENT and not CUTOFF_LABEL.search(clause)
+    ):
+        return None, False
+    token = clocks[0]
+    if token.string[token.end():].startswith("-ish") or re.search(
+        r"\b(?:around|about|approximately)\s*$", token.string[:token.start()],
+    ):
+        return None, False
+    clock = _cutoff_clock(token[0])
+    if not clock:
+        return None, False
+    hour, minute, second = map(int, clock.split(":"))
+    if hour >= 24 or minute >= 60 or second >= 60:
+        return None, False
+    # An explicit SGT suffix wins. For another zone, keep the validated model offset.
+    offset = SGT
+    if not re.search(r"\b(?:sgt|singapore time)$", token[0]) and parsed and parsed.utcoffset() != SGT.utcoffset(None):
+        if parsed.date() != day or parsed.strftime("%H:%M:%S") != clock:
+            return None, False
+        offset = parsed.tzinfo
+    return datetime(day.year, day.month, day.day, hour, minute, second, tzinfo=offset).astimezone(SGT), False
 
 
 def _polish_title(data: dict, text: str | None) -> None:
