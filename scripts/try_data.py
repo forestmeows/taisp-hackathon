@@ -27,7 +27,7 @@ from shared.contract import Cohort, ExtractedItem, Kind, Source, User
 
 FIXED_NOW = datetime(2026, 11, 29, 12, tzinfo=db.SGT)
 TABLES = ('users', 'items', 'user_items', 'change_log',
-          'cohort_events', 'senior_links', 'senior_pings')
+          'cohort_events', 'senior_links', 'senior_pings', 'advice_threads', 'advice_messages', 'advice_routes')
 
 
 def _seed_quietly() -> None:
@@ -348,6 +348,104 @@ class DatabaseChecks(unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError):
             db.save_item(ExtractedItem('Must roll back', Kind.EVENT, Source.NTU), self.user_id)
         self.assertEqual(_snapshot(), before)
+
+    def test_anonymous_advice_roundtrip_and_access(self) -> None:
+        """Only the two participants can reply/close; routes use private message IDs."""
+        senior_id = seed_module.EXCHANGE_SENIOR_ID
+        entry = db.open_advice_thread(self.user_id, senior_id, self.exchange.id, 'What should I prepare?')
+        thread_id = entry['thread_id']
+        self.assertEqual((entry['sender_id'], entry['recipient_id']), (self.user_id, senior_id))
+        self.assertIsNone(entry['delivered_at'])
+        self.assertNotIn('name', entry)
+        self.assertNotIn('username', entry)
+        db.mark_advice_delivery(entry['id'], senior_id, 12345)
+        db.mark_advice_receipt(entry['id'], self.user_id, 23456)
+        self.assertEqual(db.advice_thread_for_message(senior_id, 12345), thread_id)
+        self.assertEqual(db.advice_thread_for_message(self.user_id, 23456), thread_id)
+        self.assertIsNone(db.advice_thread_for_message(self.peer_id, 12345))
+        self.assertIsNone(db.advice_thread_for_message(self.user_id, 12345))
+        answer = db.reply_to_advice(senior_id, thread_id, 'Start with your essay.')
+        self.assertEqual(answer['recipient_id'], self.user_id)
+        followup = db.reply_to_advice(self.user_id, thread_id, 'Which documents do I need?')
+        self.assertEqual(followup['recipient_id'], senior_id)
+        for function, args in (
+            (db.advice_thread, (self.peer_id, thread_id)),
+            (db.reply_to_advice, (self.peer_id, thread_id, 'Intruder')),
+            (db.close_advice_thread, (self.peer_id, thread_id)),
+            (db.advice_message_for_retry, (senior_id, entry['id'])),
+        ):
+            with self.subTest(function=function.__name__), self.assertRaises(PermissionError):
+                function(*args)
+        self.assertFalse(db.close_advice_thread(senior_id, thread_id)['was_closed'])
+        self.assertTrue(db.close_advice_thread(self.user_id, thread_id)['was_closed'])
+        with self.assertRaises(ValueError):
+            db.reply_to_advice(self.user_id, thread_id, 'A closed thread must not send')
+        # Native replies still resolve to the closed conversation, so the bot
+        # rejects them instead of accidentally sending their text to Gemini.
+        self.assertEqual(db.advice_thread_for_message(senior_id, 12345), thread_id)
+
+    def test_anonymous_advice_validation_and_opt_out(self) -> None:
+        """Private items, unlinked seniors, invalid text and withdrawn consent are rejected."""
+        senior_id = seed_module.EXCHANGE_SENIOR_ID
+        before = _snapshot()
+        for body in ('', ' ', '😀' * 1251):
+            with self.assertRaises(ValueError):
+                db.open_advice_thread(self.user_id, senior_id, self.exchange.id, body)
+        with self.assertRaises(PermissionError):
+            db.open_advice_thread(self.user_id, senior_id, self.private.id, 'Private work')
+        with self.assertRaises(ValueError):
+            db.open_advice_thread(self.user_id, self.peer_id, self.exchange.id, 'Unlinked')
+        with self.assertRaises(ValueError):
+            db.open_advice_thread(self.user_id, self.user_id, self.exchange.id, 'Self')
+        self.assertEqual(_snapshot(), before)
+        entry = db.open_advice_thread(self.user_id, senior_id, self.exchange.id, '😀' * 1250)
+        db.save_user(replace(db.get_user(senior_id), is_senior=False))
+        for function, args in (
+            (db.open_advice_thread, (self.user_id, senior_id, self.exchange.id, 'New question')),
+            (db.reply_to_advice, (self.user_id, entry['thread_id'], 'Follow-up')),
+            (db.advice_message_for_retry, (self.user_id, entry['id'])),
+        ):
+            with self.subTest(function=function.__name__), self.assertRaises(ValueError):
+                function(*args)
+        self.assertFalse(db.close_advice_thread(self.user_id, entry['thread_id'])['was_closed'])
+
+    def test_anonymous_advice_delivery_and_retry(self) -> None:
+        """Failed delivery stays queued; only the sender may retry it."""
+        senior_id = seed_module.EXCHANGE_SENIOR_ID
+        entry = db.open_advice_thread(self.user_id, senior_id, self.exchange.id, 'Advice?')
+        self.assertIsNone(db.advice_message_for_retry(self.user_id, entry['id'])['delivered_at'])
+        with self.assertRaises(ValueError):
+            db.mark_advice_delivery(entry['id'], self.peer_id, 10)
+        db.mark_advice_delivery(entry['id'], senior_id, 10)
+        self.assertIsNotNone(db.advice_message_for_retry(self.user_id, entry['id'])['delivered_at'])
+        with self.assertRaises(ValueError):
+            db.mark_advice_delivery(entry['id'], senior_id, 11)
+        db.close_advice_thread(self.user_id, entry['thread_id'])
+        with self.assertRaises(ValueError):
+            db.advice_message_for_retry(self.user_id, entry['id'])
+
+    def test_anonymous_advice_survives_removed_opportunity(self) -> None:
+        """An existing private conversation survives removal of the public listing."""
+        senior_id = seed_module.EXCHANGE_SENIOR_ID
+        entry = db.open_advice_thread(self.user_id, senior_id, self.exchange.id, 'Advice?')
+        with db._connect() as connection:
+            connection.execute('DELETE FROM items WHERE id = ?', (self.exchange.id,))
+        thread = db.advice_thread(self.user_id, entry['thread_id'])
+        self.assertIsNone(thread['item_id'])
+        self.assertEqual(thread['item_title'], self.exchange.title)
+        self.assertEqual(db.reply_to_advice(senior_id, thread['id'], 'Still here')['recipient_id'], self.user_id)
+
+    def test_seed_clears_advice_without_reusing_conversation_ids(self) -> None:
+        """Reseeding clears private mailboxes; old buttons cannot address a new conversation."""
+        senior_id = seed_module.EXCHANGE_SENIOR_ID
+        first = db.open_advice_thread(self.user_id, senior_id, self.exchange.id, 'Old question')
+        db.mark_advice_delivery(first['id'], senior_id, 100)
+        _seed_quietly()
+        with self.assertRaises(ValueError):
+            db.advice_thread(self.user_id, first['thread_id'])
+        self.assertIsNone(db.advice_thread_for_message(senior_id, 100))
+        second = db.open_advice_thread(self.user_id, senior_id, self.exchange.id, 'New question')
+        self.assertGreater(second['thread_id'], first['thread_id'])
 
     def test_seed_repeats_and_weekday_deadlines(self) -> None:
         """Reseeding avoids duplicates; each weekday has future reminders and crunch data."""

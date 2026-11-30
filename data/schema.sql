@@ -89,6 +89,46 @@ CREATE TABLE IF NOT EXISTS senior_pings (
     sent_at TEXT NOT NULL
 );
 
+-- Anonymous to participants, not to the operator: routing IDs stay in SQLite.
+-- AUTOINCREMENT prevents old Telegram buttons from pointing at a new thread
+-- after a demo reset. Deleting an opportunity does not erase an existing chat.
+CREATE TABLE IF NOT EXISTS advice_threads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id INTEGER REFERENCES items(id) ON DELETE SET NULL,
+    item_title TEXT NOT NULL,
+    junior_id INTEGER NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
+    senior_id INTEGER NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    closed_at TEXT,
+    CHECK (junior_id <> senior_id)
+);
+
+CREATE TABLE IF NOT EXISTS advice_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id INTEGER NOT NULL REFERENCES advice_threads(id) ON DELETE CASCADE,
+    sender_id INTEGER NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
+    recipient_id INTEGER NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    delivered_at TEXT,
+    telegram_message_id INTEGER,
+    receipt_message_id INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_advice_recipient_message
+    ON advice_messages(recipient_id, telegram_message_id);
+CREATE INDEX IF NOT EXISTS idx_advice_sender_receipt
+    ON advice_messages(sender_id, receipt_message_id);
+
+-- Every bot prompt/receipt in the private conversation is a valid native Reply
+-- target, including after restart and after the conversation has closed.
+CREATE TABLE IF NOT EXISTS advice_routes (
+    telegram_id INTEGER NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
+    telegram_message_id INTEGER NOT NULL,
+    thread_id INTEGER NOT NULL REFERENCES advice_threads(id) ON DELETE CASCADE,
+    PRIMARY KEY (telegram_id, telegram_message_id)
+);
+
 -- A private item can only appear on its owner's list.
 CREATE TRIGGER IF NOT EXISTS private_save_insert
 BEFORE INSERT ON user_items

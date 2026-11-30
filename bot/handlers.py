@@ -33,6 +33,7 @@ types stay visible as overdue. /browse and reminders still exclude expired items
     "awaiting"      "fix", "ask", "edit", "quota" or "publish" -> what the user's NEXT message is for
     "pending_publish" True if the pending (low-confidence) item came from /publish
     "ask_item"      item id the user is asking seniors about
+    "advice_thread" conversation selected by Reply (routing itself persists in SQLite)
     "edit_item"     item id the user is editing
     "quota_item"    item id the publisher is setting a 🎯 quota for
 """
@@ -213,6 +214,38 @@ async def handle_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
     message = update.effective_message
 
+    # Advice is a private, text-only mailbox. Intercept BEFORE announcement
+    # heuristics: questions/replies must never be passed to Gemini by mistake.
+    replied = getattr(message, 'reply_to_message', None)
+    thread_id = (backend.advice_thread_for_message(user.telegram_id, replied.message_id)
+                 if replied is not None and _private_advice_chat(message) else None)
+    if thread_id is not None:
+        _clear_advice_draft(context)
+        context.user_data.update(awaiting='advice_reply', advice_thread=thread_id)
+        await _send_advice_reply(message, context, user, thread_id)
+        return
+    advice_mode = context.user_data.get('awaiting')
+    if _is_advice_reply_target(replied):
+        current_question = (advice_mode == 'ask' and
+                            context.user_data.get('ask_prompt_id') == replied.message_id)
+        if not current_question:
+            await message.reply_text(
+                'That anonymous conversation or draft is no longer available. '
+                'Your text was not sent to anyone. Tap Ask anonymously to start again.')
+            return
+    if advice_mode in ('ask', 'advice_reply'):
+        if not _private_advice_chat(message):
+            await message.reply_text('Please ask and reply in your private chat with the bot.')
+            return
+        if not message.text:
+            await message.reply_text('Anonymous advice supports text only. Type your message, or /cancel.')
+            return
+        if advice_mode == 'ask':
+            await _send_senior_ping(message, context, user, message.text)
+        else:
+            await _send_advice_reply(message, context, user, context.user_data.get('advice_thread'))
+        return
+
     # 1. Is this an answer to a question we asked (Fix / Edit / Quota / Ask a senior)?
     #    A forwarded post, an image, or a long announcement is NEVER treated as an answer:
     #    on stage it's easy to forget you tapped ✏️ Edit and then paste the next poster.
@@ -232,9 +265,6 @@ async def handle_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 context.user_data.pop(key, None)
         await message.reply_text("ℹ️ That looks like a new item, so I stopped waiting for your previous answer.")
         awaiting = None
-    if awaiting == "ask" and message.text:
-        await _send_senior_ping(message, context, user, message.text)
-        return
     if awaiting == "fix" and message.text:
         await _apply_fix(message, context, user, message.text)
         return
@@ -870,44 +900,196 @@ async def _on_accept(update: Update, user: User, item_id: int) -> None:
 # ---------------------------------------------------------------------------
 # Ask a senior
 # ---------------------------------------------------------------------------
+def _private_advice_chat(message: Message) -> bool:
+    return getattr(getattr(message, 'chat', None), 'type', None) == 'private'
+
+
+def _is_advice_reply_target(message: Message | None) -> bool:
+    """Fail closed on old advice messages after a reset or expired question draft.
+
+    Never feed a private reply to the AI just because its routing record has
+    disappeared. Only inspect the heading of a message originally sent by a bot.
+    """
+    if not getattr(getattr(message, 'from_user', None), 'is_bot', False):
+        return False
+    return (getattr(message, 'text', None) or '').startswith((
+        '🙋 What would you like to ask anonymously', '🙋 Anonymous junior', '🙋 Anonymous senior',
+        '↩️ Anonymous reply to Conversation #', '🔒 Anonymous conversation #',
+        '✅ Your message was sent anonymously.', '⚠️ Your message is saved but could not be delivered.',
+    ))
+
+
+def _available_advice_seniors(item_id: int, asker_id: int) -> list[User]:
+    return [senior for senior in backend.seniors_for(item_id)
+            if senior.telegram_id != asker_id and not backend.is_demo_account(senior.telegram_id)]
+
+
+def _clear_advice_draft(context: ContextTypes.DEFAULT_TYPE) -> None:
+    if context.user_data.get('awaiting') in ('ask', 'advice_reply'):
+        for key in ('awaiting', 'ask_item', 'ask_prompt_id', 'advice_thread'):
+            context.user_data.pop(key, None)
+
+
+async def _valid_advice_text(message: Message) -> bool:
+    if not message.text or not message.text.strip():
+        await message.reply_text('Anonymous advice supports text only. Type your message, or /cancel.')
+        return False
+    if len(message.text.strip().encode('utf-16-le')) // 2 > backend.ADVICE_TEXT_LIMIT:
+        await message.reply_text(f'Please shorten your message to {backend.ADVICE_TEXT_LIMIT} characters or fewer.')
+        return False
+    return True
+
+
 async def _on_ask(update: Update, context: ContextTypes.DEFAULT_TYPE, item_id: int) -> None:
+    if not _private_advice_chat(update.callback_query.message):
+        await update.callback_query.message.reply_text('Please open a private chat with the bot to ask anonymously.')
+        return
+    _clear_advice_draft(context)
     item = backend.get_item(item_id)
     if item is None or not item.is_public:
         await update.callback_query.message.reply_text("Ask a senior only works for public items.")
         return
+    if not _available_advice_seniors(item_id, update.effective_user.id):
+        await update.callback_query.message.reply_text(
+            'No real senior is available for this item yet. Demo senior accounts cannot reply.')
+        return
+    context.user_data.pop('advice_thread', None)
     context.user_data["awaiting"] = "ask"
     context.user_data["ask_item"] = item_id
-    await update.callback_query.message.reply_text(
-        f"🙋 What would you like to ask seniors about <b>{msg.esc(item.title)}</b>?\n"
-        "Type your question (or /cancel).", parse_mode=HTML)
+    prompt = await update.callback_query.message.reply_text(
+        f"🙋 What would you like to ask anonymously about <b>{msg.esc(item.title)}</b>?\n\n"
+        f"{msg.ADVICE_PRIVACY}\n\nType your question (or /cancel).", parse_mode=HTML)
+    context.user_data['ask_prompt_id'] = prompt.message_id
+
+
+async def _deliver_advice(context: ContextTypes.DEFAULT_TYPE, entry: dict) -> bool:
+    if entry['delivered_at'] is not None:
+        return True  # Repeated Retry taps must not resend a successfully delivered message.
+    if backend.is_demo_account(entry['recipient_id']):
+        return False
+    try:
+        sent = await context.bot.send_message(
+            chat_id=entry['recipient_id'], text=msg.format_advice_message(entry),
+            reply_markup=msg.advice_buttons(entry['thread_id']), protect_content=True,
+        )
+    except TelegramError:
+        # Don't log bodies or identify a participant in user-facing errors.
+        log.info('Anonymous advice delivery failed for conversation %s', entry['thread_id'])
+        return False
+    backend.mark_advice_delivery(entry['id'], entry['recipient_id'], sent.message_id)
+    return True
+
+
+async def _advice_receipt(message: Message, user: User, entry: dict, delivered: bool) -> None:
+    receipt = await message.reply_text(
+        msg.format_advice_receipt(entry, delivered),
+        reply_markup=msg.advice_buttons(entry['thread_id'], None if delivered else entry['id']),
+        protect_content=True,
+    )
+    backend.mark_advice_receipt(entry['id'], user.telegram_id, receipt.message_id)
 
 
 async def _send_senior_ping(message: Message, context: ContextTypes.DEFAULT_TYPE, user: User, question: str) -> None:
+    if not await _valid_advice_text(message):
+        return
     item_id = context.user_data.pop("ask_item", None)
+    context.user_data.pop('ask_prompt_id', None)
+    context.user_data.pop('awaiting', None)
     item = backend.get_item(item_id) if item_id else None
     if item is None or not item.is_public:
         await message.reply_text("Something went wrong — tap 🙋 Ask a senior again.")
         return
-    seniors = [s for s in backend.seniors_for(item.id) if s.telegram_id != user.telegram_id]
+    seniors = _available_advice_seniors(item.id, user.telegram_id)
     if not seniors:
-        await message.reply_text("No seniors have signed up for this one yet. 😕")
+        await message.reply_text('No real senior is available for this item yet. Demo senior accounts cannot reply.')
         return
-
-    ping = msg.format_senior_ping(user.name, user.cohort, user.telegram_id,
-                                  message.from_user.username, item, question)
-    live = 0
     for senior in seniors:
         try:
-            backend.record_senior_ping(user.telegram_id, senior.telegram_id, item.id, question)
+            entry = backend.open_advice_thread(user.telegram_id, senior.telegram_id, item.id, question)
         except (ValueError, PermissionError) as error:
-            log.warning("Ping not recorded for senior %s: %s", senior.telegram_id, error)
+            await message.reply_text(f'Could not open an anonymous conversation: {error}')
             continue
-        if await _safe_send(context, senior.telegram_id, ping):
-            live += 1
-    names = ", ".join(msg.esc(s.name) for s in seniors)
-    simulated = len(seniors) - live
-    note = f"\n<i>({simulated} demo senior account(s) simulated)</i>" if simulated else ""
-    await message.reply_text(f"📨 Sent your question to {len(seniors)} senior(s): {names}.{note}", parse_mode=HTML)
+        delivered = await _deliver_advice(context, entry)
+        await _advice_receipt(message, user, entry, delivered)
+
+
+async def _on_advice_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, user: User, thread_id: int) -> None:
+    if not _private_advice_chat(update.callback_query.message):
+        await update.callback_query.message.reply_text('Please reply in your private chat with the bot.')
+        return
+    _clear_advice_draft(context)
+    try:
+        backend.advice_thread(user.telegram_id, thread_id)
+    except (ValueError, PermissionError) as error:
+        await update.callback_query.message.reply_text(str(error))
+        return
+    context.user_data['awaiting'] = 'advice_reply'
+    context.user_data['advice_thread'] = thread_id
+    prompt = await update.callback_query.message.reply_text(
+        f'↩️ Anonymous reply to Conversation #{thread_id}.\n{msg.ADVICE_PRIVACY}\n\n'
+        'Type your text reply, or /cancel.')
+    backend.bind_advice_message(user.telegram_id, thread_id, prompt.message_id)
+
+
+async def _send_advice_reply(message: Message, context: ContextTypes.DEFAULT_TYPE, user: User,
+                             thread_id: int | None) -> None:
+    if not await _valid_advice_text(message):
+        return
+    try:
+        entry = backend.reply_to_advice(user.telegram_id, thread_id, message.text)
+    except (ValueError, PermissionError) as error:
+        if context.user_data.get('advice_thread') == thread_id:
+            context.user_data.pop('awaiting', None)
+            context.user_data.pop('advice_thread', None)
+        await message.reply_text(str(error))
+        return
+    if context.user_data.get('advice_thread') == thread_id:
+        context.user_data.pop('awaiting', None)
+        context.user_data.pop('advice_thread', None)
+    delivered = await _deliver_advice(context, entry)
+    await _advice_receipt(message, user, entry, delivered)
+
+
+async def _on_advice_retry(update: Update, context: ContextTypes.DEFAULT_TYPE, user: User, message_id: int) -> None:
+    if not _private_advice_chat(update.callback_query.message):
+        await update.callback_query.message.reply_text('Please retry in your private chat with the bot.')
+        return
+    try:
+        entry = backend.advice_message_for_retry(user.telegram_id, message_id)
+    except (ValueError, PermissionError) as error:
+        await update.callback_query.message.reply_text(str(error))
+        return
+    delivered = await _deliver_advice(context, entry)
+    await _quietly(update.callback_query.edit_message_text(
+        msg.format_advice_receipt(entry, delivered),
+        reply_markup=msg.advice_buttons(entry['thread_id'], None if delivered else entry['id']),
+    ))
+
+
+async def _on_advice_close(update: Update, context: ContextTypes.DEFAULT_TYPE, user: User, thread_id: int) -> None:
+    if not _private_advice_chat(update.callback_query.message):
+        await update.callback_query.message.reply_text('Please close conversations from your private chat with the bot.')
+        return
+    try:
+        thread = backend.close_advice_thread(user.telegram_id, thread_id)
+    except (ValueError, PermissionError) as error:
+        await update.callback_query.message.reply_text(str(error))
+        return
+    if context.user_data.get('advice_thread') == thread_id:
+        context.user_data.pop('awaiting', None)
+        context.user_data.pop('advice_thread', None)
+    await _quietly(update.callback_query.edit_message_reply_markup(None))
+    text = f'🔒 Anonymous conversation #{thread_id} is closed. No further replies will be relayed.'
+    receipt = await update.callback_query.message.reply_text(text)
+    backend.bind_advice_message(user.telegram_id, thread_id, receipt.message_id)
+    if not thread['was_closed']:
+        other = thread['senior_id'] if user.telegram_id == thread['junior_id'] else thread['junior_id']
+        try:
+            notice = await context.bot.send_message(chat_id=other, text=text, protect_content=True)
+        except TelegramError:
+            log.info('Anonymous close notification could not be delivered.')
+        else:
+            backend.bind_advice_message(other, thread_id, notice.message_id)
 
 
 # ---------------------------------------------------------------------------
@@ -940,6 +1122,12 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _on_accept(update, user, int(value))
     elif action == "ask":
         await _on_ask(update, context, int(value))
+    elif action == 'advreply':
+        await _on_advice_reply(update, context, user, int(value))
+    elif action == 'advretry':
+        await _on_advice_retry(update, context, user, int(value))
+    elif action == 'advclose':
+        await _on_advice_close(update, context, user, int(value))
     elif action == "lp":
         await _on_list_page(update, user, int(value))
     elif action == "li":
@@ -1147,7 +1335,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     for key in ("awaiting", "publish_at", "pending", "pending_source", "pending_publish", "pending_match",
-                "ask_item", "edit_item", "quota_item", "choices"):
+                "ask_item", "ask_prompt_id", "advice_thread", "edit_item", "quota_item", "choices"):
         context.user_data.pop(key, None)
     await update.effective_message.reply_text("👌 Cancelled.")
 
