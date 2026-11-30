@@ -204,7 +204,7 @@ def seed() -> None:
     with db._connect() as connection:
         connection.execute('BEGIN IMMEDIATE')
         # Delete children before parents, respecting foreign keys. Keep the schema.
-        for table in ('senior_pings', 'senior_links', 'cohort_events', 'change_log',
+        for table in ('advice_routes', 'advice_messages', 'advice_threads', 'senior_pings', 'senior_links', 'cohort_events', 'change_log',
                       'user_items', 'items', 'users'):
             connection.execute(f'DELETE FROM {table}')
 

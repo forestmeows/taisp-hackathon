@@ -38,6 +38,9 @@ if USE_FAKE_DATA:
         public_items, publish_item, record_senior_ping, save_count, save_item, save_user,
         savers_of, seniors_for, set_original, set_quota, unpublish_item, update_item, weekly_digest,
         promote_cohorts,
+        open_advice_thread, advice_thread, reply_to_advice, advice_message_for_retry,
+        mark_advice_delivery, mark_advice_receipt, advice_thread_for_message, close_advice_thread,
+        bind_advice_message,
     )
     DEMO_USER_ID = None
 else:
@@ -50,6 +53,9 @@ else:
         items_for_user, original_for, originals_for, public_items, publish_item,
         record_senior_ping, save_count, save_item, save_user, savers_of,
         seniors_for, set_original, set_quota, unpublish_item, update_item, promote_cohorts,
+        open_advice_thread, advice_thread, reply_to_advice, advice_message_for_retry,
+        mark_advice_delivery, mark_advice_receipt, advice_thread_for_message, close_advice_thread,
+        bind_advice_message,
     )
     from data.digests import weekly_digest  # noqa: F401
     from data.planner import check_clash, crunch_weeks  # noqa: F401
@@ -57,6 +63,7 @@ else:
 
 # Gemini errors carry a message that is safe to show to users.
 from ai.gemini import GeminiError  # noqa: E402,F401
+from data.db import ADVICE_TEXT_LIMIT  # noqa: E402,F401
 
 # Seeded demo accounts use made-up Telegram ids in ONE narrow block: 900,000,000-900,000,999
 # (data/seed.py uses 900000001-900000017). Real Telegram ids are usually 10 digits

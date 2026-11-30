@@ -19,6 +19,7 @@ Important:
 from __future__ import annotations
 
 import logging
+import secrets
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 
@@ -378,6 +379,127 @@ def seniors_for(item_id: int) -> list[User]:
 
 def record_senior_ping(from_id: int, senior_id: int, item_id: int, question: str) -> None:
     _pings.append({"from": from_id, "senior": senior_id, "item": item_id, "question": question, "at": sgt_now()})
+
+
+# Offline backup of the anonymous mailbox. This state intentionally resets
+# with the other fakes when the process restarts; real mode uses SQLite.
+_advice_threads: dict[int, dict] = {}
+_advice_messages: dict[int, dict] = {}
+_advice_routes: dict[tuple[int, int], int] = {}
+_advice_epoch = secrets.randbits(52)  # Old offline-mode buttons must not target a new session.
+
+
+def _fake_advice_thread(telegram_id: int, thread_id: int, require_open: bool = True) -> dict:
+    thread = _advice_threads.get(thread_id)
+    if thread is None:
+        raise ValueError('That conversation no longer exists.')
+    if telegram_id not in (thread['junior_id'], thread['senior_id']):
+        raise PermissionError('This conversation is not available to you.')
+    if require_open and thread['closed_at'] is not None:
+        raise ValueError('This conversation is closed.')
+    return dict(thread)
+
+
+def _fake_advice_entry(message_id: int) -> dict:
+    if message_id not in _advice_messages:
+        raise ValueError('That message no longer exists.')
+    message = dict(_advice_messages[message_id])
+    thread = _advice_threads[message['thread_id']]
+    message.update({key: thread[key] for key in ('item_title', 'junior_id', 'senior_id', 'closed_at')})
+    return message
+
+
+def _fake_advice_append(thread: dict, sender_id: int, body: str) -> dict:
+    from data.db import _advice_text
+    body = _advice_text(body)
+    recipient_id = thread['senior_id'] if sender_id == thread['junior_id'] else thread['junior_id']
+    message_id = _advice_epoch + len(_advice_messages) + 1
+    _advice_messages[message_id] = dict(
+        id=message_id, thread_id=thread['id'], sender_id=sender_id, recipient_id=recipient_id,
+        body=body, created_at=sgt_now().isoformat(), delivered_at=None,
+        telegram_message_id=None, receipt_message_id=None,
+    )
+    return _fake_advice_entry(message_id)
+
+
+def open_advice_thread(junior_id: int, senior_id: int, item_id: int, question: str) -> dict:
+    from data.db import _advice_text
+    question = _advice_text(question)
+    item = get_item(item_id)
+    if junior_id not in _users or item is None:
+        raise ValueError('Please subscribe and choose an available public item.')
+    if not item.is_public:
+        raise PermissionError('Advice is only available for public items.')
+    senior = _users.get(senior_id)
+    if (junior_id == senior_id or senior is None or not senior.is_senior
+            or senior_id not in {user.telegram_id for user in seniors_for(item_id)}):
+        raise ValueError('That senior is not currently accepting questions for this item.')
+    thread_id = _advice_epoch + len(_advice_threads) + 1
+    _advice_threads[thread_id] = dict(id=thread_id, item_id=item_id, item_title=item.title,
+                                   junior_id=junior_id, senior_id=senior_id,
+                                   created_at=sgt_now().isoformat(), closed_at=None)
+    record_senior_ping(junior_id, senior_id, item_id, question)
+    return _fake_advice_append(_advice_threads[thread_id], junior_id, question)
+
+
+def advice_thread(telegram_id: int, thread_id: int) -> dict:
+    return _fake_advice_thread(telegram_id, thread_id)
+
+
+def reply_to_advice(telegram_id: int, thread_id: int, body: str) -> dict:
+    thread = _fake_advice_thread(telegram_id, thread_id)
+    if not _users[thread['senior_id']].is_senior:
+        raise ValueError('This senior is no longer accepting questions.')
+    return _fake_advice_append(thread, telegram_id, body)
+
+
+def advice_message_for_retry(telegram_id: int, message_id: int) -> dict:
+    entry = _fake_advice_entry(message_id)
+    if entry['sender_id'] != telegram_id:
+        raise PermissionError('Only the sender can retry this message.')
+    _fake_advice_thread(telegram_id, entry['thread_id'])
+    if not _users[entry['senior_id']].is_senior:
+        raise ValueError('This senior is no longer accepting questions.')
+    return entry
+
+
+def mark_advice_delivery(message_id: int, recipient_id: int, telegram_message_id: int) -> None:
+    entry = _advice_messages[message_id]
+    if entry['recipient_id'] != recipient_id or entry['delivered_at'] is not None:
+        raise ValueError('Message unavailable or already delivered.')
+    entry.update(delivered_at=sgt_now().isoformat(), telegram_message_id=telegram_message_id)
+    bind_advice_message(recipient_id, entry['thread_id'], telegram_message_id)
+
+
+def mark_advice_receipt(message_id: int, sender_id: int, telegram_message_id: int) -> None:
+    if _advice_messages[message_id]['sender_id'] == sender_id:
+        _advice_messages[message_id]['receipt_message_id'] = telegram_message_id
+        bind_advice_message(sender_id, _advice_messages[message_id]['thread_id'], telegram_message_id)
+
+
+def bind_advice_message(telegram_id: int, thread_id: int, telegram_message_id: int) -> None:
+    _fake_advice_thread(telegram_id, thread_id, require_open=False)
+    key = (telegram_id, telegram_message_id)
+    if key in _advice_routes and _advice_routes[key] != thread_id:
+        raise ValueError('That message already belongs to another conversation.')
+    _advice_routes[key] = thread_id
+
+
+def advice_thread_for_message(telegram_id: int, telegram_message_id: int) -> int | None:
+    if (telegram_id, telegram_message_id) in _advice_routes:
+        return _advice_routes[(telegram_id, telegram_message_id)]
+    for entry in reversed(list(_advice_messages.values())):
+        if ((entry['recipient_id'] == telegram_id and entry['telegram_message_id'] == telegram_message_id)
+                or (entry['sender_id'] == telegram_id and entry['receipt_message_id'] == telegram_message_id)):
+            return entry['thread_id']
+    return None
+
+
+def close_advice_thread(telegram_id: int, thread_id: int) -> dict:
+    thread = _fake_advice_thread(telegram_id, thread_id, require_open=False)
+    thread['was_closed'] = thread['closed_at'] is not None
+    _advice_threads[thread_id]['closed_at'] = sgt_now().isoformat()
+    return thread
 
 
 # ---------------------------------------------------------------------------

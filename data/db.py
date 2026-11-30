@@ -509,3 +509,181 @@ def record_senior_ping(from_id: int, senior_id: int, item_id: int, question: str
                VALUES (?, ?, ?, ?, ?)''',
             (from_id, senior_id, item_id, question.strip(), _now()),
         )
+
+
+# Anonymous advice is an internal extension; existing shared APIs stay intact.
+ADVICE_TEXT_LIMIT = 2500  # UTF-16 units, leaving space for the Telegram heading.
+
+
+def _advice_text(body: str) -> str:
+    if not isinstance(body, str) or not body.strip():
+        raise ValueError('Please type a question or reply.')
+    body = body.strip()
+    if len(body.encode('utf-16-le')) // 2 > ADVICE_TEXT_LIMIT:
+        raise ValueError(f'Please shorten your message to {ADVICE_TEXT_LIMIT} characters or fewer.')
+    return body
+
+
+def _advice_thread(connection, telegram_id, thread_id, require_open=True) -> dict:
+    row = connection.execute('SELECT * FROM advice_threads WHERE id = ?', (thread_id,)).fetchone()
+    if row is None:
+        raise ValueError('That conversation no longer exists.')
+    if telegram_id not in (row['junior_id'], row['senior_id']):
+        raise PermissionError('This conversation is not available to you.')
+    if require_open and row['closed_at'] is not None:
+        raise ValueError('This conversation is closed.')
+    return dict(row)
+
+
+def _advice_message(connection, message_id) -> dict:
+    row = connection.execute(
+        '''SELECT m.*, t.item_title, t.junior_id, t.senior_id, t.closed_at
+           FROM advice_messages AS m JOIN advice_threads AS t ON t.id = m.thread_id
+           WHERE m.id = ?''', (message_id,),
+    ).fetchone()
+    if row is None:
+        raise ValueError('That message no longer exists.')
+    return dict(row)
+
+
+def open_advice_thread(junior_id: int, senior_id: int, item_id: int, question: str) -> dict:
+    """Create one private pair and queue the question before attempting delivery."""
+    question = _advice_text(question)
+    if junior_id == senior_id:
+        raise ValueError('Please choose another senior.')
+    with _connect() as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        _require_user(connection, junior_id)
+        item = _require_item(connection, item_id)
+        if not item.is_public:
+            raise PermissionError('Advice is only available for public items.')
+        linked = connection.execute(
+            '''SELECT 1 FROM senior_links AS s JOIN users AS u ON u.telegram_id = s.senior_id
+               WHERE s.item_id = ? AND s.senior_id = ? AND u.is_senior = 1''',
+            (item_id, senior_id),
+        ).fetchone()
+        if linked is None:
+            raise ValueError('That senior is not currently accepting questions for this item.')
+        stamp = _now()
+        thread_id = connection.execute(
+            '''INSERT INTO advice_threads (item_id, item_title, junior_id, senior_id, created_at)
+               VALUES (?, ?, ?, ?, ?)''', (item_id, item.title, junior_id, senior_id, stamp),
+        ).lastrowid
+        message_id = connection.execute(
+            '''INSERT INTO advice_messages (thread_id, sender_id, recipient_id, body, created_at)
+               VALUES (?, ?, ?, ?, ?)''', (thread_id, junior_id, senior_id, question, stamp),
+        ).lastrowid
+        connection.execute(
+            '''INSERT INTO senior_pings (from_id, senior_id, item_id, question, sent_at)
+               VALUES (?, ?, ?, ?, ?)''', (junior_id, senior_id, item_id, question, stamp),
+        )
+        return _advice_message(connection, message_id)
+
+
+def advice_thread(telegram_id: int, thread_id: int) -> dict:
+    """Authorize a Reply button without exposing either participant to the other."""
+    with _connect() as connection:
+        return _advice_thread(connection, telegram_id, thread_id)
+
+
+def reply_to_advice(telegram_id: int, thread_id: int, body: str) -> dict:
+    body = _advice_text(body)
+    with _connect() as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        thread = _advice_thread(connection, telegram_id, thread_id)
+        if not connection.execute(
+            'SELECT is_senior FROM users WHERE telegram_id = ?', (thread['senior_id'],),
+        ).fetchone()['is_senior']:
+            raise ValueError('This senior is no longer accepting questions.')
+        recipient = thread['senior_id'] if telegram_id == thread['junior_id'] else thread['junior_id']
+        message_id = connection.execute(
+            '''INSERT INTO advice_messages (thread_id, sender_id, recipient_id, body, created_at)
+               VALUES (?, ?, ?, ?, ?)''', (thread_id, telegram_id, recipient, body, _now()),
+        ).lastrowid
+        return _advice_message(connection, message_id)
+
+
+def advice_message_for_retry(telegram_id: int, message_id: int) -> dict:
+    with _connect() as connection:
+        entry = _advice_message(connection, message_id)
+        if entry['sender_id'] != telegram_id:
+            raise PermissionError('Only the sender can retry this message.')
+        _advice_thread(connection, telegram_id, entry['thread_id'])
+        senior = connection.execute('SELECT is_senior FROM users WHERE telegram_id = ?',
+                                    (entry['senior_id'],)).fetchone()
+        if not senior['is_senior']:
+            raise ValueError('This senior is no longer accepting questions.')
+        return entry
+
+
+def mark_advice_delivery(message_id: int, recipient_id: int, telegram_message_id: int) -> None:
+    with _connect() as connection:
+        count = connection.execute(
+            '''UPDATE advice_messages SET delivered_at = ?, telegram_message_id = ?
+               WHERE id = ? AND recipient_id = ? AND delivered_at IS NULL''',
+            (_now(), telegram_message_id, message_id, recipient_id),
+        ).rowcount
+        if not count:
+            raise ValueError('Message unavailable or already delivered.')
+        entry = _advice_message(connection, message_id)
+        _bind_advice_message(connection, recipient_id, entry['thread_id'], telegram_message_id)
+
+
+def mark_advice_receipt(message_id: int, sender_id: int, telegram_message_id: int) -> None:
+    with _connect() as connection:
+        count = connection.execute(
+            'UPDATE advice_messages SET receipt_message_id = ? WHERE id = ? AND sender_id = ?',
+            (telegram_message_id, message_id, sender_id),
+        ).rowcount
+        if count:
+            entry = _advice_message(connection, message_id)
+            _bind_advice_message(connection, sender_id, entry['thread_id'], telegram_message_id)
+
+
+def _bind_advice_message(connection, telegram_id, thread_id, telegram_message_id) -> None:
+    _advice_thread(connection, telegram_id, thread_id, require_open=False)
+    connection.execute(
+        '''INSERT INTO advice_routes (telegram_id, telegram_message_id, thread_id)
+           VALUES (?, ?, ?) ON CONFLICT(telegram_id, telegram_message_id) DO NOTHING''',
+        (telegram_id, telegram_message_id, thread_id),
+    )
+    row = connection.execute(
+        'SELECT thread_id FROM advice_routes WHERE telegram_id = ? AND telegram_message_id = ?',
+        (telegram_id, telegram_message_id),
+    ).fetchone()
+    if row['thread_id'] != thread_id:
+        raise ValueError('That message already belongs to another conversation.')
+
+
+def bind_advice_message(telegram_id: int, thread_id: int, telegram_message_id: int) -> None:
+    with _connect() as connection:
+        _bind_advice_message(connection, telegram_id, thread_id, telegram_message_id)
+
+
+def advice_thread_for_message(telegram_id: int, telegram_message_id: int) -> int | None:
+    """Route Telegram's native Reply using that user's own private-chat message ID."""
+    with _connect() as connection:
+        route = connection.execute(
+            'SELECT thread_id FROM advice_routes WHERE telegram_id = ? AND telegram_message_id = ?',
+            (telegram_id, telegram_message_id),
+        ).fetchone()
+        if route is not None:
+            return route['thread_id']
+        row = connection.execute(
+            '''SELECT thread_id FROM advice_messages
+               WHERE (recipient_id = ? AND telegram_message_id = ?)
+                  OR (sender_id = ? AND receipt_message_id = ?)
+               ORDER BY id DESC LIMIT 1''',
+            (telegram_id, telegram_message_id, telegram_id, telegram_message_id),
+        ).fetchone()
+        return row['thread_id'] if row is not None else None
+
+
+def close_advice_thread(telegram_id: int, thread_id: int) -> dict:
+    with _connect() as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        thread = _advice_thread(connection, telegram_id, thread_id, require_open=False)
+        thread['was_closed'] = thread['closed_at'] is not None
+        if not thread['was_closed']:
+            connection.execute('UPDATE advice_threads SET closed_at = ? WHERE id = ?', (_now(), thread_id))
+        return thread

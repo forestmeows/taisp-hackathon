@@ -417,10 +417,39 @@ def format_daily_reminder(items: list[Item], levels: dict[int, tuple[str, bool]]
 
 def format_senior_ping(asker_name: str, asker_cohort: Cohort, asker_id: int,
                        asker_username: str | None, item: Item, question: str) -> str:
-    """The message a senior receives."""
-    contact = f"@{esc(asker_username)}" if asker_username else f'<a href="tg://user?id={asker_id}">open chat</a>'
-    return (f"🙋 <b>{esc(asker_name)}</b> ({asker_cohort.value}) is asking about "
-            f"<b>{esc(item.title)}</b>:\n\n“{esc(question)}”\n\nReply to them: {contact}")
+    """Legacy formatter: never include identity or direct-contact links."""
+    return f'🙋 Anonymous question about <b>{esc(item.title)}</b>:\n\n{esc(question)}'
+
+
+ADVICE_PRIVACY = (
+    'Your name and username are hidden from the other person. '
+    'The bot operator can access routing IDs and messages. '
+    'Avoid identifying details in your text.'
+)
+
+
+def format_advice_message(entry: dict) -> str:
+    """Plain text only: no forwarded sender metadata, names, IDs or profile links."""
+    role = 'Anonymous junior' if entry['sender_id'] == entry['junior_id'] else 'Anonymous senior'
+    title = ' '.join(entry['item_title'].split())[:120]
+    return (f'🙋 {role} · Conversation #{entry["thread_id"]}\n{title}\n\n'
+            f'{entry["body"]}\n\nReply using the button or Telegram Reply. '
+            'Either person can close this conversation.')
+
+
+def format_advice_receipt(entry: dict, delivered: bool) -> str:
+    status = ('✅ Your message was sent anonymously.' if delivered else
+              '⚠️ Your message is saved but could not be delivered. Tap Retry to try again.')
+    return f'{status}\nConversation #{entry["thread_id"]}\nNames and usernames are hidden from each other.'
+
+
+def advice_buttons(thread_id: int, retry_message_id: int | None = None) -> InlineKeyboardMarkup:
+    first = (InlineKeyboardButton('🔄 Retry delivery', callback_data=f'advretry:{retry_message_id}')
+             if retry_message_id is not None else
+             InlineKeyboardButton('↩️ Reply anonymously', callback_data=f'advreply:{thread_id}'))
+    return InlineKeyboardMarkup([[first, InlineKeyboardButton(
+        '🔒 Close', callback_data=f'advclose:{thread_id}',
+    )]])
 
 
 WELCOME = (
@@ -527,7 +556,7 @@ def browse_buttons(item: Item, already_saved: bool, is_publisher: bool = False) 
     row = []
     if not already_saved:
         row.append(InlineKeyboardButton("✅ Accept", callback_data=f"acc:{item.id}"))
-    row.append(InlineKeyboardButton("🙋 Ask a senior", callback_data=f"ask:{item.id}"))
+    row.append(InlineKeyboardButton("🙋 Ask anonymously", callback_data=f"ask:{item.id}"))
     rows = [row]
     if is_publisher:
         rows.append([
